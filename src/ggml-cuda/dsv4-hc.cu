@@ -2,9 +2,10 @@
 #include "dsv4-hc.cuh"
 
 
-static constexpr int DSV4_HC = 4;
+// (tierlm: the stream mixer for 2 streams too, as a template parameter; pre and post take any count)
 
 
+template <int DSV4_HC>
 static __device__ void dsv4_hc_comb_norm_cols(float * comb, float eps) {
     for (int idst = 0; idst < DSV4_HC; ++idst) {
         float sum = eps;
@@ -19,6 +20,7 @@ static __device__ void dsv4_hc_comb_norm_cols(float * comb, float eps) {
     }
 }
 
+template <int DSV4_HC>
 static __device__ void dsv4_hc_comb_norm_rows(float * comb, float eps) {
     for (int isrc = 0; isrc < DSV4_HC; ++isrc) {
         float sum = eps;
@@ -33,6 +35,7 @@ static __device__ void dsv4_hc_comb_norm_rows(float * comb, float eps) {
     }
 }
 
+template <int DSV4_HC>
 static __global__ void dsv4_hc_comb_f32(
         const float * mixes,
         const float * scale,
@@ -86,10 +89,10 @@ static __global__ void dsv4_hc_comb_f32(
         }
     }
 
-    dsv4_hc_comb_norm_cols(comb, eps);
+    dsv4_hc_comb_norm_cols<DSV4_HC>(comb, eps);
     for (int32_t i = 1; i < n_iter; ++i) {
-        dsv4_hc_comb_norm_rows(comb, eps);
-        dsv4_hc_comb_norm_cols(comb, eps);
+        dsv4_hc_comb_norm_rows<DSV4_HC>(comb, eps);
+        dsv4_hc_comb_norm_cols<DSV4_HC>(comb, eps);
     }
 
     for (int isrc = 0; isrc < DSV4_HC; ++isrc) {
@@ -194,7 +197,8 @@ static __global__ void dsv4_hc_post_f32(
     dst[i0*sd0 + idst*sd1 + it*sd2] = sum;
 }
 
-void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+template <int DSV4_HC>
+static void dsv4_hc_comb_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * mixes = dst->src[0];
     const ggml_tensor * scale = dst->src[1];
     const ggml_tensor * base  = dst->src[2];
@@ -227,7 +231,7 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const dim3 grid_dims((n_tokens + block_size - 1) / block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    ggml_cuda_kernel_launch(dsv4_hc_comb_f32, launch_params,
+    ggml_cuda_kernel_launch(dsv4_hc_comb_f32<DSV4_HC>, launch_params,
             (const float *) mixes->data, (const float *) scale->data, (const float *) base->data, (float *) dst->data,
             n_tokens,
             nbm0 / sizeof(float), nbm1 / sizeof(float),
@@ -235,6 +239,14 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             nbb0 / sizeof(float),
             nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
             eps, n_iter);
+}
+
+void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->src[0]->ne[0] == (2 + 2)*2) {
+        dsv4_hc_comb_launch<2>(ctx, dst);
+    } else {
+        dsv4_hc_comb_launch<4>(ctx, dst);
+    }
 }
 
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

@@ -11413,8 +11413,8 @@ void ggml_compute_forward_gated_delta_net(
 
 // ggml_compute_forward_dsv4_hc_comb
 
+template <int64_t hc>
 static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {
-    constexpr int64_t hc = 4;
 
     for (int64_t idst = 0; idst < hc; ++idst) {
         float sum = eps;
@@ -11429,8 +11429,8 @@ static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {
     }
 }
 
+template <int64_t hc>
 static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps) {
-    constexpr int64_t hc = 4;
 
     for (int64_t isrc = 0; isrc < hc; ++isrc) {
         float sum = eps;
@@ -11445,6 +11445,7 @@ static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps) {
     }
 }
 
+template <int64_t hc>
 static void ggml_compute_forward_dsv4_hc_comb_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -11457,7 +11458,6 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
     GGML_ASSERT(base->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
-    constexpr int64_t hc = 4;
     constexpr int64_t comb_offset = 2*hc;
     constexpr int64_t hc_mix_dim = (2 + hc)*hc;
 
@@ -11517,10 +11517,10 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
             }
         }
 
-        ggml_dsv4_hc_comb_norm_cols(comb, eps);
+        ggml_dsv4_hc_comb_norm_cols<hc>(comb, eps);
         for (int32_t i = 1; i < n_iter; ++i) {
-            ggml_dsv4_hc_comb_norm_rows(comb, eps);
-            ggml_dsv4_hc_comb_norm_cols(comb, eps);
+            ggml_dsv4_hc_comb_norm_rows<hc>(comb, eps);
+            ggml_dsv4_hc_comb_norm_cols<hc>(comb, eps);
         }
 
         for (int64_t isrc = 0; isrc < hc; ++isrc) {
@@ -11540,7 +11540,11 @@ void ggml_compute_forward_dsv4_hc_comb(
     switch (src0->type) {
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_dsv4_hc_comb_f32(params, dst);
+                if (src0->ne[0] == (2 + 2)*2) {
+                    ggml_compute_forward_dsv4_hc_comb_f32<2>(params, dst); // tierlm: 2 streams
+                } else {
+                    ggml_compute_forward_dsv4_hc_comb_f32<4>(params, dst);
+                }
             } break;
         default:
             {

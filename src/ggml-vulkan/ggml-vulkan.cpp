@@ -15889,7 +15889,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
                 if (op->op == GGML_OP_DSV4_HC_COMB) {
-                    return device->pipeline_dsv4_hc_comb_f32 != nullptr;
+                    // (tierlm: ggml takes 2 streams too; the shader is for 4)
+                    return device->pipeline_dsv4_hc_comb_f32 != nullptr && op->src[0]->ne[0] == 24;
                 }
                 return true;
             }
