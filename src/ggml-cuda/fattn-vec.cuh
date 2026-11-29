@@ -110,7 +110,8 @@ static __global__ void flash_attn_ext_vec(
     K += nb13*sequence + nb12*(head / gqa_ratio);
     V += nb23*sequence + nb22*(head / gqa_ratio);
 
-    const half * maskh  = (const half  *) (mask + nb33*(sequence % ne33) + nb31*ic0);
+    // (tierlm: a mask per head, ne32 == the heads, as the CPU's: Inkling 2's bias by distance, see docs/GGML_CHANGES.md)
+    const half * maskh  = (const half  *) (mask + nb33*(sequence % ne33) + nb32*(head % ne32) + nb31*ic0);
 
     const float slope = get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
 
