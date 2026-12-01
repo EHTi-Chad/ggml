@@ -7,6 +7,7 @@
 #include "simd-mappings.h"
 
 #define GGML_FA_TILE_Q  64
+#define GGML_FA_SPLIT_MAX_Q 16   // tierlm: queries at most for the split-KV path (a speculative check)
 #define GGML_FA_TILE_KV 64
 
 #ifdef __cplusplus
