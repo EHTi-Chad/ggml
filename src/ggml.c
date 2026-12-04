@@ -1826,22 +1826,19 @@ static struct ggml_tensor * ggml_new_tensor_impl(
 
     struct ggml_tensor * const result = (struct ggml_tensor *)((char *)ctx->mem_buffer + obj_new->offs);
 
-    *result = (struct ggml_tensor) {
-        /*.type         =*/ type,
-        /*.buffer       =*/ NULL,
-        /*.ne           =*/ { 1, 1, 1, 1 },
-        /*.nb           =*/ { 0, 0, 0, 0 },
-        /*.op           =*/ GGML_OP_NONE,
-        /*.op_params    =*/ { 0 },
-        /*.flags        =*/ 0,
-        /*.src          =*/ { NULL },
-        /*.view_src     =*/ view_src,
-        /*.view_offs    =*/ view_offs,
-        /*.data         =*/ obj_alloc_size > 0 ? (void *)(result + 1) : data,
-        /*.name         =*/ { 0 },
-        /*.extra        =*/ NULL,
-        /*.padding      =*/ { 0 },
-    };
+    // tierlm: every byte of the tensor is set, the gap after `type` too. A struct literal leaves that gap as
+    // whatever was on the stack, and the CUDA engine compares whole tensors to tell whether a graph built again
+    // is the one it recorded: with stray bytes in them it warmed up and recorded anew, a few milliseconds each time.
+    memset(result, 0, sizeof(*result));
+    result->type      = type;
+    result->ne[0]     = 1;
+    result->ne[1]     = 1;
+    result->ne[2]     = 1;
+    result->ne[3]     = 1;
+    result->op        = GGML_OP_NONE;
+    result->view_src  = view_src;
+    result->view_offs = view_offs;
+    result->data      = obj_alloc_size > 0 ? (void *)(result + 1) : data;
 
     // TODO: this should not be needed as long as we don't rely on aligned SIMD loads
     //GGML_ASSERT_ALIGNED(result->data);
