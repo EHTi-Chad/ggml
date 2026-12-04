@@ -667,6 +667,72 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
     }
 }
 
+// tierlm: the listed rows only (see ggml_get_to_fp16_rows_cuda)
+template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
+static __global__ void dequantize_rows(const void * __restrict__ vx, half * __restrict__ y,
+        const int64_t ne00, const int64_t ne01, const int64_t ne0203, const uint3 ne02,
+        const int64_t s01, const int64_t s02, const int64_t s03, const int32_t * __restrict__ rows, const int64_t n_rows) {
+    const int64_t i00 = 2 * (int64_t(blockDim.x)*blockIdx.x + threadIdx.x);
+    if (i00 >= ne00) {
+        return;
+    }
+    for (int64_t ir = blockIdx.y; ir < n_rows; ir += gridDim.y) {
+        const int64_t i01 = rows[ir];
+        if (i01 < 0 || i01 >= ne01) {
+            continue;
+        }
+        for (int64_t i0203 = blockIdx.z; i0203 < ne0203; i0203 += gridDim.z) {
+            const uint2 dm = fast_div_modulo((uint32_t)i0203, ne02);
+            const int64_t i02 = dm.y;
+            const int64_t i03 = dm.x;
+
+            const int64_t ibx0 = i03*s03 + i02*s02 + i01*s01;
+            const int64_t ib = ibx0 + i00/qk;
+            const int64_t iqs = (i00%qk)/qr;
+            const int64_t iybs = i00 - i00%qk;
+            const int64_t y_offset = qr == 1 ? 1 : qk/2;
+
+            float2 v;
+            dequantize_kernel(vx, ib, iqs, v);
+
+            const int64_t iy0 = (i0203*ne01 + i01)*ne00 + iybs + iqs;
+            y[iy0 + 0]        = __float2half(v.x);
+            y[iy0 + y_offset] = __float2half(v.y);
+        }
+    }
+}
+
+template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
+static void dequantize_rows_cuda(const void * vx, half * y,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const int64_t s01, const int64_t s02, const int64_t s03, const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
+    if (n_rows <= 0) {
+        return;
+    }
+    const int64_t ne0203 = ne02*ne03;
+    const uint3 ne02_fdv = init_fastdiv_values(ne02);
+    const dim3 num_blocks((ne00 + 2*CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / (2*CUDA_DEQUANTIZE_BLOCK_SIZE), (int)std::min(n_rows, (int64_t)65535), (int)std::min(ne0203, (int64_t)65535));
+    dequantize_rows<qk, qr, dequantize_kernel><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>
+        (vx, y, ne00, ne01, ne0203, ne02_fdv, s01, s02, s03, rows, n_rows);
+}
+
+to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_0:
+            return dequantize_rows_cuda<QK4_0, QR4_0, dequantize_q4_0>;
+        case GGML_TYPE_Q4_1:
+            return dequantize_rows_cuda<QK4_1, QR4_1, dequantize_q4_1>;
+        case GGML_TYPE_Q5_0:
+            return dequantize_rows_cuda<QK5_0, QR5_0, dequantize_q5_0>;
+        case GGML_TYPE_Q5_1:
+            return dequantize_rows_cuda<QK5_1, QR5_1, dequantize_q5_1>;
+        case GGML_TYPE_Q8_0:
+            return dequantize_rows_cuda<QK8_0, QR8_0, dequantize_q8_0>;
+        default:
+            return nullptr;
+    }
+}
+
 to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
