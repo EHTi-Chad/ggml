@@ -676,9 +676,11 @@ static __global__ void dequantize_rows(const void * __restrict__ vx, half * __re
     if (i00 >= ne00) {
         return;
     }
-    for (int64_t ir = blockIdx.y; ir < n_rows; ir += gridDim.y) {
-        const int64_t i01 = rows[ir];
-        if (i01 < 0 || i01 >= ne01) {
+    // row 0 first, always: flash attention's sparse gather reads it for its padded slots (masked to -inf, but a
+    // row left unconverted can hold NaNs, and 0 * NaN is NaN)
+    for (int64_t ir = blockIdx.y; ir <= n_rows; ir += gridDim.y) {
+        const int64_t i01 = ir == 0 ? 0 : rows[ir - 1];
+        if (i01 < 0 || i01 >= ne01 || (ir > 0 && i01 == 0)) {
             continue;
         }
         for (int64_t i0203 = blockIdx.z; i0203 < ne0203; i0203 += gridDim.z) {
@@ -706,12 +708,9 @@ template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
 static void dequantize_rows_cuda(const void * vx, half * y,
         const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
         const int64_t s01, const int64_t s02, const int64_t s03, const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
-    if (n_rows <= 0) {
-        return;
-    }
     const int64_t ne0203 = ne02*ne03;
     const uint3 ne02_fdv = init_fastdiv_values(ne02);
-    const dim3 num_blocks((ne00 + 2*CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / (2*CUDA_DEQUANTIZE_BLOCK_SIZE), (int)std::min(n_rows, (int64_t)65535), (int)std::min(ne0203, (int64_t)65535));
+    const dim3 num_blocks((ne00 + 2*CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / (2*CUDA_DEQUANTIZE_BLOCK_SIZE), (int)std::min(n_rows + 1, (int64_t)65535), (int)std::min(ne0203, (int64_t)65535));
     dequantize_rows<qk, qr, dequantize_kernel><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>
         (vx, y, ne00, ne01, ne0203, ne02_fdv, s01, s02, s03, rows, n_rows);
 }

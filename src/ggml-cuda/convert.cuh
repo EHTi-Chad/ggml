@@ -31,7 +31,7 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type);
 to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type);
 
 // tierlm: only the listed rows (dim 1) of a quantized tensor, for every dim 2 and 3, into a contiguous half tensor of
-// the same shape; rows < 0 are skipped and the other rows of y are left as they were. For sparse flash attention: the
+// the same shape, and row 0 always; rows < 0 are skipped and the other rows of y are left as they were. For sparse flash attention: the
 // rows a step gathers are converted, not the whole cache.
 typedef void (*to_fp16_rows_cuda_t)(const void * x, half * y, int64_t ne00, int64_t ne01, int64_t ne02, int64_t ne03,
                                     int64_t s01, int64_t s02, int64_t s03, const int32_t * rows, int64_t n_rows, cudaStream_t stream);
