@@ -4653,9 +4653,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
             if (fuse_stats) {
-                static std::set<int> fs_seen;
-                if (fs_seen.insert(cgraph->n_nodes).second) {
-                    std::string line = "cuda fuse stats: " + std::to_string(cgraph->n_nodes) + " nodes, " + std::to_string(fs_launch) +
+                // a prompt graph and a one-token graph can have the same node count: tell them apart by the batch
+                int64_t fs_tok = 0;
+                for (int j = 0; j < cgraph->n_nodes; j++) {
+                    if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT) fs_tok = std::max(fs_tok, cgraph->nodes[j]->src[1]->ne[1]);
+                }
+                static std::set<std::pair<int, int64_t>> fs_seen;
+                if (fs_seen.insert({cgraph->n_nodes, fs_tok}).second) {
+                    std::string line = "cuda fuse stats: " + std::to_string(cgraph->n_nodes) + " nodes, batch " + std::to_string(fs_tok) + ", " + std::to_string(fs_launch) +
                                        " ops run, cuda graph " + (use_cuda_graph ? "on" : "off") + "; fused:";
                     for (auto & [k, v] : fs_fused) line += " " + k + " (" + std::to_string(v) + ")";
                     line += "; run alone:";
