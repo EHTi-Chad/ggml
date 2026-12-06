@@ -3031,6 +3031,7 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
     args.delayed_softmax = false;
     args.prob_bias       = false;
     args.norm            = false;
+    args.scale           = false;
 
     const int      n_nodes = cgraph->n_nodes;
     ggml_tensor ** nodes   = cgraph->nodes;
@@ -3200,6 +3201,8 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
     };
 
     bool is_ok = true;
+    // (tierlm) TIERLM_CUDA_ROUTER_VIEWS=0: a view of the logits counts as their own memory again, as upstream
+    static const bool topk_views_alias = !(getenv("TIERLM_CUDA_ROUTER_VIEWS") && getenv("TIERLM_CUDA_ROUTER_VIEWS")[0] == '0');
     // one block reads all logits before it writes, so logits may alias the out nodes
     const ggml_tensor * logits_may_alias = nullptr;
     if (is_topk_moe && ggml_nrows(cgraph->nodes[node_idx]) <= TOPK_MOE_ROWS_PER_BLOCK) {
@@ -3217,7 +3220,9 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
 
-                if (!src || src->op == GGML_OP_NONE || src == logits_may_alias) {
+                // (and views of the logits: gpt-oss's delayed softmax reads them through a reshape made before the ARGSORT)
+                if (!src || src->op == GGML_OP_NONE || src == logits_may_alias ||
+                        (logits_may_alias && src->view_src == logits_may_alias && topk_views_alias)) {
                     continue;
                 }
 
