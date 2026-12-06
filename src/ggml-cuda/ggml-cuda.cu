@@ -84,6 +84,7 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <cstdarg>
@@ -3603,6 +3604,17 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return true;
     }
 
+    // (tierlm) sigmoid, then scale: one kernel
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_SCALE
+     && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID) {
+        const ggml_tensor * unary = cgraph->nodes[node_idx];
+        const ggml_tensor * scale = cgraph->nodes[node_idx+1];
+
+        return ggml_get_unary_op(unary) == GGML_UNARY_OP_SIGMOID && scale->src[0] == unary &&
+               unary->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32 && unary->src[0]->type == GGML_TYPE_F32 &&
+               ggml_is_contiguous(unary->src[0]) && ggml_is_contiguous(scale) && ggml_are_same_shape(unary->src[0], scale);
+    }
+
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_SQR
      && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_RELU) {
         const ggml_tensor * unary = cgraph->nodes[node_idx];
@@ -4433,6 +4445,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 1;
     }
 
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_sigmoid_scale(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        return 1;
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
         ggml_cuda_op_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
@@ -4544,6 +4561,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            // TIERLM_CUDA_FUSE_STATS=1 (tierlm developers): what each graph launched and what was fused into what,
+            // printed the first time a graph of a size is evaluated (or captured)
+            static const bool fuse_stats = getenv("TIERLM_CUDA_FUSE_STATS") != nullptr;
+            int fs_launch = 0;
+            std::map<std::string, int> fs_fused, fs_plain;
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
                 if (is_concurrent_event_active) {
@@ -4589,6 +4611,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
+                    if (fuse_stats) {
+                        std::string k = std::string(ggml_op_desc(node)) + ".." + ggml_op_desc(cgraph->nodes[i + nodes_to_skip]) + " x" + std::to_string(nodes_to_skip + 1);
+                        fs_fused[k]++; fs_launch++;
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -4615,6 +4641,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                if (fuse_stats) { fs_plain[ggml_op_desc(node)]++; fs_launch++; }
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
@@ -4624,6 +4651,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
                }
+            }
+            if (fuse_stats) {
+                static std::set<int> fs_seen;
+                if (fs_seen.insert(cgraph->n_nodes).second) {
+                    std::string line = "cuda fuse stats: " + std::to_string(cgraph->n_nodes) + " nodes, " + std::to_string(fs_launch) +
+                                       " ops run, cuda graph " + (use_cuda_graph ? "on" : "off") + "; fused:";
+                    for (auto & [k, v] : fs_fused) line += " " + k + " (" + std::to_string(v) + ")";
+                    line += "; run alone:";
+                    for (auto & [k, v] : fs_plain) line += " " + k + " " + std::to_string(v);
+                    GGML_LOG_INFO("%s\n", line.c_str());
+                }
             }
         }
 

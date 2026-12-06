@@ -761,6 +761,38 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
     }
 }
 
+/* fused sigmoid + scale (tierlm): s * sigmoid(x) + b, the same arithmetic as the two kernels */
+
+static __global__ void sigmoid_scale_f32(const float * x, float * dst, const float s, const float b, const int k) {
+    ggml_cuda_pdl_lc();
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    const float sig = op_sigmoid(x[i]);
+    dst[i] = s * sig + b;
+}
+
+void ggml_cuda_op_sigmoid_scale(ggml_backend_cuda_context & ctx, ggml_tensor * sigmoid_node, ggml_tensor * scale_node) {
+    const ggml_tensor * src = sigmoid_node->src[0];
+    cudaStream_t stream = ctx.stream();
+
+    GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(scale_node));
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && scale_node->type == GGML_TYPE_F32);
+
+    float s, b;
+    memcpy(&s, (const float *) scale_node->op_params + 0, sizeof(float));
+    memcpy(&b, (const float *) scale_node->op_params + 1, sizeof(float));
+
+    const int k = ggml_nelements(src);
+    const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
+    ggml_cuda_kernel_launch(sigmoid_scale_f32, launch_params, (const float *) src->data, (float *) scale_node->data, s, b, k);
+}
+
 /* fused relu + sqr */
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {
