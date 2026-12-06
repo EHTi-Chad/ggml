@@ -4765,6 +4765,20 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             }
         }
     }
+    // TIERLM_CUDA_FUSE_STATS: every 1,000 graphs, how many ran as a CUDA graph and why the others didn't
+    if (getenv("TIERLM_CUDA_FUSE_STATS")) {
+        static int n_all = 0, n_replay = 0, n_capture = 0, n_disabled = 0, n_incompat = 0, n_warm = 0;
+        n_all++;
+        if (use_cuda_graph) { if (cuda_graph_update_required) n_capture++; else n_replay++; }
+        else if (!graph->is_enabled()) n_disabled++;
+        else if (!ggml_cuda_graph_check_compability(cgraph)) n_incompat++;
+        else n_warm++;
+        if (n_all == 1000) {
+            GGML_LOG_INFO("cuda graphs, last 1000 graphs: %d replayed, %d recorded again, %d run directly while warming up or after a change, "
+                          "%d with an op that can't be recorded, %d with graphs off\n", n_replay, n_capture, n_warm, n_incompat, n_disabled);
+            n_all = n_replay = n_capture = n_disabled = n_incompat = n_warm = 0;
+        }
+    }
 #endif // USE_CUDA_GRAPH
 
     if (use_cuda_graph && cuda_graph_update_required) {
