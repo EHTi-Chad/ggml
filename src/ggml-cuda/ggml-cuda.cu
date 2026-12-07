@@ -4470,6 +4470,58 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     return 0;
 }
 
+// TIERLM_CUDA_OP_TIMES=1 (tierlm developers): GPU time of every launched op (fused groups counted as one),
+// summed by op and printed per batch size every 128 graphs. CUDA graphs are off while it is on, and each op is
+// timed with its own pair of events, so the sum is kernel time only: compare it with the profile's "work" time
+// (taken with graphs on) to see how much of a step is launch gaps rather than kernels.
+struct tierlm_op_times {
+    struct acc { double us = 0; long n = 0; };
+    struct per_batch { std::map<std::string, acc> ops; long graphs = 0; double total_us = 0; double wall_us = 0; };
+    std::map<int64_t, per_batch> batches;
+    std::vector<cudaEvent_t> ev;
+    std::vector<std::string> keys;
+    int used = 0;
+    cudaEvent_t get() {
+        if (used == (int) ev.size()) { cudaEvent_t e; CUDA_CHECK(cudaEventCreate(&e)); ev.push_back(e); }
+        return ev[used++];
+    }
+    static bool on() { static const bool v = getenv("TIERLM_CUDA_OP_TIMES") != nullptr; return v; }
+    static std::string key(const ggml_tensor * node, int n_fused, const ggml_tensor * last) {
+        std::string k = ggml_op_desc(node);
+        if (n_fused > 1) k += std::string("..") + ggml_op_desc(last) + " x" + std::to_string(n_fused);
+        if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0]) {
+            k += std::string(" ") + ggml_type_name(node->src[0]->type) + " " + std::to_string(node->src[0]->ne[0]) + "x" + std::to_string(node->src[0]->ne[1]);
+        }
+        return k;
+    }
+    void finish(cudaStream_t stream, int64_t batch) {
+        if (used < 2) { used = 0; keys.clear(); return; }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        per_batch & b = batches[batch];
+        for (size_t i = 0; i < keys.size(); i++) {
+            float ms = 0; CUDA_CHECK(cudaEventElapsedTime(&ms, ev[2*i], ev[2*i + 1]));
+            acc & a = b.ops[keys[i]]; a.us += ms * 1000.0; a.n++; b.total_us += ms * 1000.0;
+        }
+        float wall = 0; CUDA_CHECK(cudaEventElapsedTime(&wall, ev[0], ev[2*keys.size() - 1])); b.wall_us += wall * 1000.0;
+        used = 0; keys.clear();
+        if (++b.graphs < 128) return;
+        std::vector<std::pair<std::string, acc>> v(b.ops.begin(), b.ops.end());
+        std::sort(v.begin(), v.end(), [](auto & x, auto & y) { return x.second.us > y.second.us; });
+        long launches = 0; for (auto & [k, a] : v) launches += a.n;
+        GGML_LOG_INFO("op times, batch %lld, %ld graphs: %.0f launches and %.1f us of kernels per graph (first to last op %.1f us without CUDA graphs)\n",
+                      (long long) batch, b.graphs, (double) launches / b.graphs, b.total_us / b.graphs, b.wall_us / b.graphs);
+        double shown = 0;
+        for (size_t i = 0; i < v.size() && i < 40; i++) {
+            const acc & a = v[i].second; shown += a.us;
+            GGML_LOG_INFO("op times:   %7.1f us %5.1f%%  %5.1f x %6.2f us  %s\n", a.us / b.graphs, 100.0 * a.us / b.total_us,
+                          (double) a.n / b.graphs, a.us / a.n, v[i].first.c_str());
+        }
+        if (v.size() > 40) GGML_LOG_INFO("op times:   %7.1f us  the other %zu kinds\n", (b.total_us - shown) / b.graphs, v.size() - 40);
+        batches.erase(batch);
+    }
+};
+static tierlm_op_times & tierlm_op_times_get() { static tierlm_op_times t; return t; }
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -4615,9 +4667,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                const bool ot = tierlm_op_times::on();
+                cudaEvent_t ot_end = nullptr;
+                if (ot) { CUDA_CHECK(cudaEventRecord(tierlm_op_times_get().get(), cuda_ctx->stream())); ot_end = tierlm_op_times_get().get(); }
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
+                    if (ot) {
+                        CUDA_CHECK(cudaEventRecord(ot_end, cuda_ctx->stream()));
+                        tierlm_op_times_get().keys.push_back(tierlm_op_times::key(node, nodes_to_skip + 1, cgraph->nodes[i + nodes_to_skip]));
+                    }
                     if (fuse_stats) {
                         std::string k = std::string(ggml_op_desc(node)) + ".." + ggml_op_desc(cgraph->nodes[i + nodes_to_skip]) + " x" + std::to_string(nodes_to_skip + 1);
                         fs_fused[k]++; fs_launch++;
@@ -4654,10 +4713,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                if (ot) {
+                    CUDA_CHECK(cudaEventRecord(ot_end, cuda_ctx->stream()));
+                    tierlm_op_times_get().keys.push_back(tierlm_op_times::key(node, 1, node));
+                }
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
                }
+            }
+            if (tierlm_op_times::on()) {
+                int64_t ot_tok = 0;
+                for (int j = 0; j < cgraph->n_nodes; j++) {
+                    if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT) ot_tok = std::max(ot_tok, cgraph->nodes[j]->src[1]->ne[1]);
+                }
+                tierlm_op_times_get().finish(cuda_ctx->stream(), ot_tok);
             }
             if (fuse_stats) {
                 // a prompt graph and a one-token graph can have the same node count: tell them apart by the batch
@@ -4777,6 +4847,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             }
         }
     }
+    if (tierlm_op_times::on()) { use_cuda_graph = false; cuda_graph_update_required = false; }
     // TIERLM_CUDA_FUSE_STATS: every 1,000 graphs, how many ran as a CUDA graph and why the others didn't
     if (getenv("TIERLM_CUDA_FUSE_STATS")) {
         static int n_all = 0, n_replay = 0, n_capture = 0, n_disabled = 0, n_incompat = 0, n_warm = 0;
