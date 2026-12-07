@@ -4513,8 +4513,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 // (taken with graphs on) to see how much of a step is launch gaps rather than kernels.
 // (op times) The GPU is held at the start of each run of 64 ops until they are all queued, so it runs them back to
 // back as it would a CUDA graph and each op's events time the kernel, not the CPU queueing it.
+// (at most 5 ms: an op that waits on the CPU while the GPU is held would otherwise wait for good)
 static __global__ void tierlm_hold_until(const volatile int * flag, int value) {
-    while (*flag < value) { __nanosleep(200); }
+    unsigned long long t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    while (*flag < value) {
+        __nanosleep(200);
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        if (t - t0 > 5000000ull) break;
+    }
 }
 struct tierlm_op_times {
     struct acc { double us = 0; long n = 0; };
