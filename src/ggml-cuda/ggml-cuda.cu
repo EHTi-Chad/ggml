@@ -4684,9 +4684,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 static const bool hold = !(getenv("TIERLM_CUDA_OP_HOLD") && getenv("TIERLM_CUDA_OP_HOLD")[0] == '0');
                 int64_t b = 0;
                 for (int j = 0; j < cgraph->n_nodes; j++) {
-                    if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT || cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID) b = std::max(b, cgraph->nodes[j]->src[1]->ne[1] * (cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID ? cgraph->nodes[j]->src[1]->ne[2] : 1));
+                    if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT) b = std::max(b, cgraph->nodes[j]->src[1]->ne[1]);
+                    if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID) b = std::max(b, cgraph->nodes[j]->src[1]->ne[2]);   // (tokens)
                 }
-                tierlm_op_times_get().hold_ok = hold && b <= 64 && !is_concurrent_event_active;
+                tierlm_op_times_get().hold_ok = hold && b <= 4 && !is_concurrent_event_active;   // (a reply's step or a check: no op waits on the CPU)
             }
             // TIERLM_CUDA_FUSE_STATS=1 (tierlm developers): what each graph launched and what was fused into what,
             // printed the first time a graph of a size is evaluated (or captured)
