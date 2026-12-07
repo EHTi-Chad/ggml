@@ -1576,6 +1576,13 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    // (tierlm) split gates: the product times out_scale; rows below gate_split go through silu into gate_lo, the rest
+    // through hi_mul x sigmoid into gate_hi (dst itself isn't written). Qwen4's stream mixers: one kernel for four.
+    ggml_tensor * gate_lo = nullptr;
+    ggml_tensor * gate_hi = nullptr;
+    int gate_split = 0;
+    float out_scale = 1.0f;
+    float hi_mul = 1.0f;
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -1589,6 +1596,11 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_gate = nullptr;
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
+    float * gate_lo = nullptr;
+    float * gate_hi = nullptr;
+    int gate_split = 0;
+    float out_scale = 1.0f;
+    float hi_mul = 1.0f;
 };
 
 struct ggml_cuda_kernel_launch_params {

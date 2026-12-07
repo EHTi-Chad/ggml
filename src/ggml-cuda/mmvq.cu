@@ -837,6 +837,18 @@ static __global__ void mul_mat_vec_q(
                         }
                     }
                 }
+                if constexpr (has_fusion && ncols_dst == 1) {
+                    if (fusion.gate_lo) {                     // (tierlm) split gates, see ggml_cuda_mm_fusion_args_host
+                        const int row = row0 + i;
+                        const float v = result * fusion.out_scale;
+                        if (row < fusion.gate_split) {
+                            fusion.gate_lo[row] = ggml_cuda_op_silu_single(v);
+                        } else {
+                            fusion.gate_hi[row - fusion.gate_split] = fusion.hi_mul / (1.0f + expf(-v));
+                        }
+                        continue;
+                    }
+                }
                 dst[j*stride_col_dst + i] = result;
             }
         }
@@ -1031,7 +1043,7 @@ static void mul_mat_vec_q_switch_fusion(
         const uint32_t ids_stride, cudaStream_t stream) {
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
-                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr || fusion.gate_lo != nullptr;
     if constexpr (c_ncols_dst == 1) {
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
@@ -1512,6 +1524,17 @@ void ggml_cuda_mul_mat_vec_q(
         }
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
+        if (fusion->gate_lo) {
+            GGML_ASSERT(!ids && !fusion->gate && !fusion->x_bias && fusion->gate_hi && dst->ne[1] == 1 && ggml_nrows(dst) == 1);
+            GGML_ASSERT(fusion->gate_lo->type == GGML_TYPE_F32 && fusion->gate_hi->type == GGML_TYPE_F32);
+            GGML_ASSERT(ggml_is_contiguous(fusion->gate_lo) && ggml_is_contiguous(fusion->gate_hi));
+            GGML_ASSERT(ggml_nelements(fusion->gate_lo) == fusion->gate_split && ggml_nelements(fusion->gate_hi) == dst->ne[0] - fusion->gate_split);
+            fusion_local.gate_lo    = (float *) fusion->gate_lo->data;
+            fusion_local.gate_hi    = (float *) fusion->gate_hi->data;
+            fusion_local.gate_split = fusion->gate_split;
+            fusion_local.out_scale  = fusion->out_scale;
+            fusion_local.hi_mul     = fusion->hi_mul;
+        }
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.

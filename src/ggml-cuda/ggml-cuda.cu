@@ -3679,6 +3679,43 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    // (tierlm) Qwen4's stream-mixer gates for one token: z = (W x) * s, silu of z's first rows and m * sigmoid of the
+    // rest, as one mul_mat_vec_q kernel instead of a product, a scale, a silu and a sigmoid with its scale (tierlm
+    // lays the nodes out in this order: model.cpp, hc_read). TIERLM_CUDA_MIX_GATES=0: as separate kernels.
+    static const bool mix_gates = !(getenv("TIERLM_CUDA_MIX_GATES") && getenv("TIERLM_CUDA_MIX_GATES")[0] == '0');
+    if (mix_gates && node->op == GGML_OP_MUL_MAT && i + 6 < cgraph->n_nodes &&
+            cuda_ctx->stream_context().concurrent_events.empty()) {
+        ggml_tensor * sc  = cgraph->nodes[i + 1];
+        ggml_tensor * vhi = cgraph->nodes[i + 2];
+        ggml_tensor * sg  = cgraph->nodes[i + 3];
+        ggml_tensor * sc2 = cgraph->nodes[i + 4];
+        ggml_tensor * vlo = cgraph->nodes[i + 5];
+        ggml_tensor * sl  = cgraph->nodes[i + 6];
+        const bool shape_ok =
+            sc->op == GGML_OP_SCALE && sc->src[0] == node && ggml_get_op_params_f32(sc, 1) == 0.0f &&
+            vhi->op == GGML_OP_VIEW && vhi->view_src == sc && sg->op == GGML_OP_UNARY && ggml_get_unary_op(sg) == GGML_UNARY_OP_SIGMOID && sg->src[0] == vhi &&
+            sc2->op == GGML_OP_SCALE && sc2->src[0] == sg && ggml_get_op_params_f32(sc2, 1) == 0.0f &&
+            vlo->op == GGML_OP_VIEW && vlo->view_src == sc && sl->op == GGML_OP_UNARY && ggml_get_unary_op(sl) == GGML_UNARY_OP_SILU && sl->src[0] == vlo &&
+            node->ne[1] == 1 && ggml_nrows(node) == 1 && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
+            ggml_nrows(vlo) == 1 && ggml_nrows(vhi) == 1 && ggml_is_contiguous(vlo) && ggml_is_contiguous(vhi) &&
+            vlo->view_offs == 0 && vhi->view_offs == (size_t) vlo->ne[0] * sizeof(float) && vlo->ne[0] + vhi->ne[0] == node->ne[0] &&
+            sl->type == GGML_TYPE_F32 && sc2->type == GGML_TYPE_F32 && ggml_is_contiguous(sl) && ggml_is_contiguous(sc2) &&
+            ggml_cuda_should_fuse_mul_mat_vec_q(node);
+        const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
+        const int outputs[] = { i + 4, i + 6 };
+        if (shape_ok && ggml_can_fuse_subgraph(cgraph, i, 7, ops, outputs, 2) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 7, outputs, 2)) {
+            ggml_cuda_mm_fusion_args_host fusion{};
+            fusion.gate_lo    = sl;
+            fusion.gate_hi    = sc2;
+            fusion.gate_split = (int) vlo->ne[0];
+            fusion.out_scale  = ggml_get_op_params_f32(sc, 0);
+            fusion.hi_mul     = ggml_get_op_params_f32(sc2, 0);
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, node->src[0], node->src[1], nullptr, node, &fusion);
+            return 6;
+        }
+    }
+
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
