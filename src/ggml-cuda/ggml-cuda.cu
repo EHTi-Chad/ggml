@@ -4586,6 +4586,31 @@ struct tierlm_op_times {
     }
 };
 static tierlm_op_times & tierlm_op_times_get() { static tierlm_op_times t; return t; }
+// TIERLM_CUDA_SKIP_OPS=a,b,... (tierlm developers, timing only: the results are wrong): ops whose name (as op times
+// prints it) starts with one of these aren't run; "!mm" means every op but the products and attention. With CUDA
+// graphs on, how much faster a step gets is what those ops cost it.
+static bool tierlm_skip_op(const std::string & k) {
+    static const std::vector<std::string> list = [] {
+        std::vector<std::string> v; const char * e = getenv("TIERLM_CUDA_SKIP_OPS");
+        if (!e) return v;
+        std::string s(e); size_t a = 0;
+        while (a <= s.size()) { size_t b = s.find(',', a); if (b == std::string::npos) b = s.size(); if (b > a) v.push_back(s.substr(a, b - a)); a = b + 1; }
+        return v;
+    }();
+    for (const std::string & p : list) {
+        if (p == "!mm") {
+            // (the expert router stays: the expert products would read ids it never wrote)
+            static const char * keep[] = { "MUL_MAT", "FLASH_ATTN", "GATED_DELTA", "SOFT_MAX", "ARGSORT", "TOP_K", "GET_ROWS", "ARGMAX", "SIGMOID..ADD", "DIV", "SUM_ROWS", "CLAMP", "SCALE" };
+            bool kept = false;
+            for (const char * kk : keep) kept = kept || k.rfind(kk, 0) == 0;
+            if (!kept) return true;
+        } else if (p == "mm") {
+            if (k.rfind("MUL_MAT", 0) == 0) return true;
+        } else if (k.rfind(p, 0) == 0) return true;
+    }
+    return false;
+}
+static bool tierlm_skip_on() { static const bool v = getenv("TIERLM_CUDA_SKIP_OPS") != nullptr; return v; }
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
@@ -4743,6 +4768,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                if (tierlm_skip_on()) {
+                    // (a node is judged by its own name: a fused group stays whole when its first op is kept)
+                    if (tierlm_skip_op(tierlm_op_times::key(node, 1, node))) continue;
+                }
                 const bool ot = tierlm_op_times::on();
                 cudaEvent_t ot_end = nullptr;
                 if (ot) {
