@@ -4511,8 +4511,28 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 // summed by op and printed per batch size every 128 graphs. CUDA graphs are off while it is on, and each op is
 // timed with its own pair of events, so the sum is kernel time only: compare it with the profile's "work" time
 // (taken with graphs on) to see how much of a step is launch gaps rather than kernels.
+// (op times) The GPU is held at the start of each run of 64 ops until they are all queued, so it runs them back to
+// back as it would a CUDA graph and each op's events time the kernel, not the CPU queueing it.
+static __global__ void tierlm_hold_until(const volatile int * flag, int value) {
+    while (*flag < value) { __nanosleep(200); }
+}
 struct tierlm_op_times {
     struct acc { double us = 0; long n = 0; };
+    int * hold_host = nullptr; int * hold_dev = nullptr; int hold_next = 0; int in_chunk = 0; bool holding = false; bool hold_ok = false;
+    void hold_start(cudaStream_t stream) {     // before an op is queued
+        if (!hold_ok) return;
+        if (!hold_host) {
+            if (cudaHostAlloc((void **) &hold_host, sizeof(int), cudaHostAllocMapped) != cudaSuccess) { hold_host = nullptr; (void) cudaGetLastError(); return; }
+            *(volatile int *) hold_host = 0;
+            CUDA_CHECK(cudaHostGetDevicePointer((void **) &hold_dev, hold_host, 0));
+        }
+        if (holding && in_chunk < 64) { in_chunk++; return; }
+        const int v = ++hold_next;
+        tierlm_hold_until<<<1, 1, 0, stream>>>(hold_dev, v);
+        if (holding) *(volatile int *) hold_host = v - 1;   // the run before this one is all queued: let it go
+        holding = true; in_chunk = 1;
+    }
+    void hold_release() { if (holding && hold_host) *(volatile int *) hold_host = hold_next; holding = false; in_chunk = 0; }
     struct per_batch { std::map<std::string, acc> ops; long graphs = 0; double total_us = 0; double wall_us = 0; };
     std::map<int64_t, per_batch> batches;
     std::vector<cudaEvent_t> ev;
@@ -4532,6 +4552,7 @@ struct tierlm_op_times {
         return k;
     }
     void finish(cudaStream_t stream, int64_t batch) {
+        hold_release();
         if (used < 2) { used = 0; keys.clear(); return; }
         CUDA_CHECK(cudaStreamSynchronize(stream));
         per_batch & b = batches[batch];
@@ -4545,7 +4566,7 @@ struct tierlm_op_times {
         std::vector<std::pair<std::string, acc>> v(b.ops.begin(), b.ops.end());
         std::sort(v.begin(), v.end(), [](auto & x, auto & y) { return x.second.us > y.second.us; });
         long launches = 0; for (auto & [k, a] : v) launches += a.n;
-        GGML_LOG_INFO("op times, batch %lld, %ld graphs: %.0f launches and %.1f us of kernels per graph (first to last op %.1f us without CUDA graphs)\n",
+        GGML_LOG_INFO("op times, batch %lld, %ld graphs: %.0f launches and %.1f us of kernels per graph (first to last op %.1f us, queued in runs of 64)\n",
                       (long long) batch, b.graphs, (double) launches / b.graphs, b.total_us / b.graphs, b.wall_us / b.graphs);
         double shown = 0;
         for (size_t i = 0; i < v.size() && i < 40; i++) {
@@ -4657,6 +4678,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            if (tierlm_op_times::on()) {
+                // (holding the GPU only for a reply's steps: a prompt batch's expert products wait for the GPU, which
+                // would wait for them. TIERLM_CUDA_OP_HOLD=0: never, each op then timed as the CPU queues it)
+                static const bool hold = !(getenv("TIERLM_CUDA_OP_HOLD") && getenv("TIERLM_CUDA_OP_HOLD")[0] == '0');
+                int64_t b = 0;
+                for (int j = 0; j < cgraph->n_nodes; j++) {
+                    if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT || cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID) b = std::max(b, cgraph->nodes[j]->src[1]->ne[1] * (cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID ? cgraph->nodes[j]->src[1]->ne[2] : 1));
+                }
+                tierlm_op_times_get().hold_ok = hold && b <= 64 && !is_concurrent_event_active;
+            }
             // TIERLM_CUDA_FUSE_STATS=1 (tierlm developers): what each graph launched and what was fused into what,
             // printed the first time a graph of a size is evaluated (or captured)
             static const bool fuse_stats = getenv("TIERLM_CUDA_FUSE_STATS") != nullptr;
@@ -4706,7 +4737,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 const bool ot = tierlm_op_times::on();
                 cudaEvent_t ot_end = nullptr;
-                if (ot) { CUDA_CHECK(cudaEventRecord(tierlm_op_times_get().get(), cuda_ctx->stream())); ot_end = tierlm_op_times_get().get(); }
+                if (ot) {
+                    tierlm_op_times_get().hold_start(cuda_ctx->stream());
+                    CUDA_CHECK(cudaEventRecord(tierlm_op_times_get().get(), cuda_ctx->stream())); ot_end = tierlm_op_times_get().get();
+                }
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
