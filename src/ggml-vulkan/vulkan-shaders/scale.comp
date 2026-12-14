@@ -18,7 +18,13 @@ void main() {
             continue;
         }
 
-        data_d[get_doffset() + idx] = D_TYPE(FLOAT_TYPE(data_a[get_aoffset() + idx]) * FLOAT_TYPE(p.param1) + FLOAT_TYPE(p.param2));
+        // (tierlm) param3, a fused neighbour: 1 = a silu of the result (SCALE, SILU), 2 = a sigmoid of the input
+        // first (SIGMOID, SCALE); 0 = the scale alone. The same arithmetic as the two ops, one pass.
+        FLOAT_TYPE v = FLOAT_TYPE(data_a[get_aoffset() + idx]);
+        if (p.param3 == 2.0f) v = FLOAT_TYPE(1.0f / (1.0f + exp(-float(v))));
+        v = v * FLOAT_TYPE(p.param1) + FLOAT_TYPE(p.param2);
+        if (p.param3 == 1.0f) v = FLOAT_TYPE(float(v) / (1.0f + exp(-float(v))));
+        data_d[get_doffset() + idx] = D_TYPE(v);
         idx += num_threads;
     }
 }

@@ -138,7 +138,11 @@ void rms_norm(uint num_iters) {
                     if (col >= ncols) {
                         continue;
                     }
-                    data_d[d_offset + col] = D_TYPE(scale * FLOAT_TYPE(data_a[a_offset + col]));
+                    // (tierlm) param2: a SCALE after the norm, fused (0: none)
+                    // (the same order of products as the two ops: (scale x) s)
+                    FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + col]);
+                    if (p.param2 != 0.0f) value = value * FLOAT_TYPE(p.param2);
+                    data_d[d_offset + col] = D_TYPE(value);
                 }
             }
 #if RMS_NORM_ROPE_FUSION

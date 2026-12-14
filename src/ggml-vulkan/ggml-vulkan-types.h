@@ -545,6 +545,14 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
 };
 
+// (tierlm) the same gate with no scale before the sigmoid
+static constexpr std::initializer_list<ggml_op> hc_post_gate_sig_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_sig_edges {
+    { 1, 0, 0 }, // scale->src[0]   == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2] == scale (post)
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
     { 1, 0, 0 }, // reshape->src[0]  == softmax
     { 2, 0, 0 }, // argsort->src[0]  == softmax
@@ -1282,6 +1290,11 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    // (tierlm) 1: SCALE then SILU as one dispatch; 2: SIGMOID then SCALE (scale.comp's param3)
+    int fused_scale_mode {};
+    bool fused_rms_scale {};                     // (tierlm) RMS_NORM then SCALE, one dispatch
+    // (tierlm) HC_POST_GATE starting at the sigmoid: SIGMOID, SCALE, DSV4_HC_POST (no scale before the sigmoid)
+    bool fused_hc_post_gate_sig {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
