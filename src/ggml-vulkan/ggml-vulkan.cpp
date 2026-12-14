@@ -15051,8 +15051,29 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             continue;
         }
 
+        // (tierlm) a node's one-input consumer that tierlm's fusions run with it (SCALE then SILU, SIGMOID then
+        // SCALE, RMS_NORM then SCALE): pulled in right after it, so nothing independent lands between them
+        auto const &pull_pair = [&](int idx) {
+            const ggml_tensor * a = graph->nodes[idx];
+            for (int k = idx + 1; k < std::min(idx + 15, graph->n_nodes); ++k) {
+                if (used[k] || is_empty(graph->nodes[k])) continue;
+                const ggml_tensor * b = graph->nodes[k];
+                if (b->src[0] != a || b->src[1] != nullptr) continue;
+                const bool pair =
+                    (a->op == GGML_OP_SCALE && b->op == GGML_OP_UNARY && ggml_get_unary_op(b) == GGML_UNARY_OP_SILU) ||
+                    (a->op == GGML_OP_UNARY && ggml_get_unary_op(a) == GGML_UNARY_OP_SIGMOID && b->op == GGML_OP_SCALE) ||
+                    (a->op == GGML_OP_RMS_NORM && b->op == GGML_OP_SCALE);
+                if (!pair) continue;
+                if (std::find(current_set.begin(), current_set.end(), k) != current_set.end()) return;
+                current_set.push_back(k);
+                used[k] = true;
+                return;
+            }
+        };
+
         // First, grab the next unused node.
         current_set.push_back(first_unused);
+        pull_pair(first_unused);
 
         // Loop through the next N nodes. Grab any that don't depend on other nodes that
         // haven't already been run. Nodes that have already been run have used[i] set
@@ -15118,6 +15139,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             }
             if (ok) {
                 current_set.push_back(j);
+                pull_pair(j);
 
                 int rope_idx = j;
 
