@@ -4515,6 +4515,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 // back as it would a CUDA graph and each op's events time the kernel, not the CPU queueing it.
 // (at most 5 ms: an op that waits on the CPU while the GPU is held would otherwise wait for good)
 static __global__ void tierlm_hold_until(const volatile int * flag, int value) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(flag); GGML_UNUSED(value);   // NVIDIA-only timer: the hold is never switched on there (hold_ok)
+#else
     unsigned long long t0, t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
     while (*flag < value) {
@@ -4522,6 +4525,7 @@ static __global__ void tierlm_hold_until(const volatile int * flag, int value) {
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
         if (t - t0 > 5000000ull) break;
     }
+#endif
 }
 struct tierlm_op_times {
     struct acc { double us = 0; long n = 0; };
@@ -4719,7 +4723,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT) b = std::max(b, cgraph->nodes[j]->src[1]->ne[1]);
                     if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID) b = std::max(b, cgraph->nodes[j]->src[1]->ne[2]);   // (tokens)
                 }
-                tierlm_op_times_get().hold_ok = hold && b <= 4 && !is_concurrent_event_active;   // (a reply's step or a check: no op waits on the CPU)
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+                tierlm_op_times_get().hold_ok = false;   // the hold kernel needs NVIDIA's timer
+                GGML_UNUSED(hold); GGML_UNUSED(b);
+#else
+                // (a reply's step or a check: no op waits on the CPU)
+                tierlm_op_times_get().hold_ok = hold && b <= 4 && !is_concurrent_event_active;
+#endif
             }
             // TIERLM_CUDA_FUSE_STATS=1 (tierlm developers): what each graph launched and what was fused into what,
             // printed the first time a graph of a size is evaluated (or captured)
