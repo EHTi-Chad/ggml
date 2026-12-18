@@ -1103,6 +1103,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_COMB",
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
+    "MOE_POST",
+    "MOE_WAIT",
 
     "UNARY",
 
@@ -1120,7 +1122,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1218,6 +1220,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_comb(mixes, scale, base)",
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
+    "moe_post(x, ids, w, map_hot)",
+    "moe_wait(post)",
 
     "unary(x)",
 
@@ -1235,7 +1239,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6443,6 +6447,50 @@ struct ggml_tensor * ggml_gated_delta_net(
     result->src[4] = beta;
     result->src[5] = state;
 
+    return result;
+}
+
+// ggml_moe_post / ggml_moe_wait (see ggml.h)
+
+static void ggml_moe_set_ptr(struct ggml_tensor * t, const void * p) {
+    const uint64_t v = (uint64_t)(uintptr_t)p;
+    ggml_set_op_params_i32(t, 0, (int32_t)(uint32_t)(v & 0xffffffffu));
+    ggml_set_op_params_i32(t, 1, (int32_t)(uint32_t)(v >> 32));
+}
+
+struct ggml_tensor * ggml_moe_post(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * map_hot,
+        int                   n_hot,
+        struct ggml_moe_mailbox * mb) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && w->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(ids) && ggml_is_contiguous(w));
+    GGML_ASSERT(!map_hot || (map_hot->type == GGML_TYPE_I32 && ggml_is_contiguous(map_hot)));
+    GGML_ASSERT(x->ne[1] == ids->ne[1] && ggml_nelements(w) == ggml_nelements(ids) && n_hot > 0 && mb);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, ids->ne[0], ids->ne[1]);
+    ggml_moe_set_ptr(result, mb);
+    ggml_set_op_params_i32(result, 2, n_hot);
+    result->op     = GGML_OP_MOE_POST;
+    result->src[0] = x;
+    result->src[1] = ids;
+    result->src[2] = w;
+    result->src[3] = map_hot;
+    return result;
+}
+
+struct ggml_tensor * ggml_moe_wait(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * post,
+        int                   out_dim,
+        struct ggml_moe_mailbox * mb) {
+    GGML_ASSERT(post->op == GGML_OP_MOE_POST && out_dim > 0 && mb);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, out_dim, post->ne[1]);
+    ggml_moe_set_ptr(result, mb);
+    result->op     = GGML_OP_MOE_WAIT;
+    result->src[0] = post;
     return result;
 }
 

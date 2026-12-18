@@ -1,3 +1,4 @@
+#include <atomic>
 #include "ops.h"
 
 #include "ggml-cpu.h"
@@ -12748,4 +12749,61 @@ void ggml_compute_forward_lightning_indexer(
             }
         }
     }
+}
+
+
+// ggml_compute_forward_moe_post / moe_wait (see ggml.h: the MoE host mailbox)
+
+static ggml_moe_mailbox * ggml_moe_ptr(const ggml_tensor * t) {
+    const uint64_t lo = (uint32_t)ggml_get_op_params_i32(t, 0), hi = (uint32_t)ggml_get_op_params_i32(t, 1);
+    return (ggml_moe_mailbox *)(uintptr_t)(lo | (hi << 32));
+}
+
+void ggml_compute_forward_moe_post(const ggml_compute_params * params, ggml_tensor * dst) {
+    if (params->ith != 0) return;
+    ggml_moe_mailbox * mb = ggml_moe_ptr(dst);
+    const ggml_tensor * x = dst->src[0], * ids = dst->src[1], * w = dst->src[2], * map = dst->src[3];
+    const int n_tok = (int)ids->ne[1], n_used = (int)ids->ne[0], x_dim = (int)x->ne[0], n_hot = ggml_get_op_params_i32(dst, 2);
+    GGML_ASSERT(n_tok <= mb->max_tok && n_used == mb->n_used && x_dim == mb->x_dim);
+    char * base = (char *)mb;
+    memcpy(base + ggml_moe_mailbox_ids_off(n_used, mb->max_tok), ids->data, sizeof(int32_t) * n_used * n_tok);
+    memcpy(base + ggml_moe_mailbox_w_off(n_used, mb->max_tok), w->data, sizeof(float) * n_used * n_tok);
+    memcpy(base + ggml_moe_mailbox_x_off(n_used, mb->max_tok), x->data, sizeof(float) * x_dim * n_tok);
+    // each pick's place in the VRAM part, distinct within a token (see ggml.h)
+    const int32_t * sel = (const int32_t *)ids->data;
+    const int32_t * mh = map ? (const int32_t *)map->data : nullptr;
+    int32_t * out = (int32_t *)dst->data;
+    for (int t = 0; t < n_tok; ++t) {
+        int32_t * o = out + (size_t)t * n_used;
+        if (!mh) { memcpy(o, sel + (size_t)t * n_used, sizeof(int32_t) * n_used); continue; }
+        for (int k = 0; k < n_used; ++k) o[k] = mh[sel[(size_t)t * n_used + k]];
+        for (int k = 0; k < n_used; ++k) {
+            bool dup = o[k] < 0 || o[k] >= n_hot;
+            for (int j = 0; j < k && !dup; ++j) dup = o[j] == o[k];
+            if (!dup) continue;
+            for (int32_t c = 0; c < n_hot; ++c) {
+                bool used = false;
+                for (int j = 0; j < n_used && !used; ++j) used = o[j] == c;
+                if (!used) { o[k] = c; break; }
+            }
+        }
+    }
+    mb->n_tok = n_tok;
+    std::atomic_thread_fence(std::memory_order_release);
+    mb->posted = mb->posted + 1;
+}
+
+void ggml_compute_forward_moe_wait(const ggml_compute_params * params, ggml_tensor * dst) {
+    if (params->ith != 0) return;
+    ggml_moe_mailbox * mb = ggml_moe_ptr(dst);
+    const uint32_t want = mb->posted;
+    const int64_t t0 = ggml_time_us();
+    bool ok = true;
+    while (mb->done != want) {
+        if (ggml_time_us() - t0 > 10 * 1000 * 1000) { ok = false; break; }   // (the worker never answered)
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const size_t n = (size_t)dst->ne[0] * dst->ne[1];
+    if (!ok) { mb->failed = 1; memset(dst->data, 0, n * sizeof(float)); return; }
+    memcpy(dst->data, (char *)mb + ggml_moe_mailbox_out_off(mb->n_used, mb->max_tok, mb->x_dim), n * sizeof(float));
 }

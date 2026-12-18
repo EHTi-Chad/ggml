@@ -589,6 +589,8 @@ extern "C" {
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
+        GGML_OP_MOE_POST,
+        GGML_OP_MOE_WAIT,
 
         GGML_OP_UNARY,
 
@@ -2735,6 +2737,51 @@ extern "C" {
             struct ggml_tensor  * residual,
             struct ggml_tensor  * post,
             struct ggml_tensor  * comb);
+
+    // MoE host mailbox (tierlm): pinned host memory that the GPU and a CPU worker thread both read and write, so the
+    // experts that live in host RAM run on the CPU while the GPU goes on with the rest of the layer, inside one GPU
+    // graph (no split of the graph per layer). GGML_OP_MOE_POST copies the experts' input, the router's picks and their
+    // weights into the mailbox and bumps `posted`; the worker computes the picks that live in RAM, writes their
+    // weighted sum to `out` and sets `done` to `posted`; GGML_OP_MOE_WAIT waits for that and reads `out`.
+    // POST's result: each pick's place among the experts in VRAM (map_hot[pick]), made distinct per token (a pick
+    // that lives in RAM points at the VRAM part's zero expert, repeats at unused experts: their weight is 0 there).
+    struct ggml_moe_mailbox {
+        volatile uint32_t posted;               // written by POST (after the data)
+        uint32_t          pad0[15];
+        volatile uint32_t done;                 // written by the worker (after out)
+        volatile uint32_t failed;               // set by WAIT when it stopped waiting (the worker never answered)
+        uint32_t          pad1[14];
+        int32_t           n_tok;                // written by POST
+        int32_t           n_used, x_dim, out_dim, max_tok;   // set by the host when it makes the mailbox
+        int32_t           pad2[11];
+    };
+    // where the arrays start in a mailbox (each 256-byte aligned), and its whole size
+    static inline size_t ggml_moe_mailbox_ids_off(int n_used, int max_tok) { (void)n_used; (void)max_tok; return 256; }
+    static inline size_t ggml_moe_mailbox_w_off  (int n_used, int max_tok) { return 256 + (((size_t)n_used * max_tok * 4 + 255) & ~(size_t)255); }
+    static inline size_t ggml_moe_mailbox_x_off  (int n_used, int max_tok) { return ggml_moe_mailbox_w_off(n_used, max_tok) + (((size_t)n_used * max_tok * 4 + 255) & ~(size_t)255); }
+    static inline size_t ggml_moe_mailbox_out_off(int n_used, int max_tok, int x_dim) { return ggml_moe_mailbox_x_off(n_used, max_tok) + (((size_t)x_dim * max_tok * 4 + 255) & ~(size_t)255); }
+    static inline size_t ggml_moe_mailbox_size(int n_used, int max_tok, int x_dim, int out_dim) {
+        return ggml_moe_mailbox_out_off(n_used, max_tok, x_dim) + (((size_t)out_dim * max_tok * 4 + 255) & ~(size_t)255);
+    }
+
+    // x: [x_dim, n_tok] f32, ids: [n_used, n_tok] i32, w: [1, n_used, n_tok] f32 (all contiguous), map_hot: [1, n_expert]
+    // i32 (each expert's place in the VRAM part, its zero expert n_hot - 1 for those in RAM), or NULL (the picks as they
+    // are: no VRAM part); result: i32 [n_used, n_tok]
+    GGML_API struct ggml_tensor * ggml_moe_post(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * map_hot,
+            int                   n_hot,
+            struct ggml_moe_mailbox * mb);
+
+    // waits for the worker's answer to `post` (its result: the RAM experts' weighted sum), f32 [out_dim, n_tok]
+    GGML_API struct ggml_tensor * ggml_moe_wait(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * post,
+            int                   out_dim,
+            struct ggml_moe_mailbox * mb);
 
     // custom operators
 

@@ -2119,6 +2119,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_dsv4_hc_post(params, tensor);
             } break;
+        case GGML_OP_MOE_POST:
+            {
+                ggml_compute_forward_moe_post(params, tensor);
+            } break;
+        case GGML_OP_MOE_WAIT:
+            {
+                ggml_compute_forward_moe_wait(params, tensor);
+            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2293,6 +2301,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_SUM_ROWS:
         case GGML_OP_MEAN:
         case GGML_OP_ARGMAX:
+        case GGML_OP_MOE_POST:
+        case GGML_OP_MOE_WAIT:
             {
                 n_tasks = 1;
             } break;
