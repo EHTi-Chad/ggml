@@ -219,31 +219,38 @@ template <> __device__ __forceinline__ float wf<float>(const float * w, int64_t 
 template <> __device__ __forceinline__ float wf<half>(const half * w, int64_t i) { return __half2float(w[i]); }
 template <> __device__ __forceinline__ float wf<nv_bfloat16>(const nv_bfloat16 * w, int64_t i) { return __bfloat162float(w[i]); }
 
-constexpr int FG_RPB = 4;
+constexpr int FG_NW = 4;                                   // warps a row (one row a block)
 
 template <typename W>
-static __global__ void __launch_bounds__(FG_RPB * WS) k_fgemv(const Segs p) {
+static __global__ void __launch_bounds__(FG_NW * WS) k_fgemv(const Segs p) {
+    __shared__ float sm[FG_NW];
     int si = 0;
     while (si + 1 < p.n && (int) blockIdx.x >= p.start[si + 1]) ++si;
     const Seg & s = p.s[si];
-    const int row = (blockIdx.x - p.start[si]) * FG_RPB + threadIdx.x / WS;
+    const int row = blockIdx.x - p.start[si];
     if (row >= s.rows) return;
-    const int lane = threadIdx.x % WS;
+    const int tid = threadIdx.x;
     const W * w = (const W *) s.w + (int64_t) row * s.srb;
     float acc = 0.0f;
     constexpr int V = 16 / sizeof(W);                       // numbers in 16 bytes
-    if (p.k % (V * WS) == 0 && ((uintptr_t) w % 16) == 0) {
-        for (int i = lane * V; i < p.k; i += V * WS) {
+    if (p.k % V == 0 && ((uintptr_t) w % 16) == 0) {
+        for (int i = tid * V; i < p.k; i += V * FG_NW * WS) {
             const uint4 raw = *(const uint4 *) (w + i);
             const W * wv = (const W *) &raw;
 #pragma unroll
             for (int j = 0; j < V; ++j) acc += wf<W>(wv, j) * p.yf[i + j];
         }
     } else {
-        for (int i = lane; i < p.k; i += WS) acc += wf<W>(w, i) * p.yf[i];
+        for (int i = tid; i < p.k; i += FG_NW * WS) acc += wf<W>(w, i) * p.yf[i];
     }
     acc = wsum(acc);
-    if (lane == 0) epi_row(p, s, row, acc);
+    if (tid % WS == 0) sm[tid / WS] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        for (int i = 0; i < FG_NW; ++i) t += sm[i];
+        epi_row(p, s, row, t);
+    }
 }
 
 // ---- the step's numbers, in the card's memory (written by the graph's first copy) ----
@@ -279,48 +286,51 @@ static __global__ void __launch_bounds__(256) k_hcnorm(const float * X, const fl
 }
 
 // ---- a stream mixer's read: h[e] = s sum_k sigmoid(up[k E + e] . sd) xn[k E + e] ----
-// The up product's rows of one e for all copies in one block, so the gated mean is made where the rows are: a block
-// takes 32 e in a row (one q8_1 block of h), HC x WPC warps, warp (k, w) the rows k E + e of its 32 / WPC e (their
-// loads all in flight together), then the gated mean and h's q8_1 block. sd (rank floats) is made q8_1 here.
-// scale: 1/HC, or 1 when the norm weights already hold it.
-constexpr int MIX_RPW_MAX = 32;
+// A block per 32 e and copy k (8 warps, 4 rows each, their loads together) writes sigmoid(up . sd) for its rows;
+// the last of a group's HC blocks to finish (a counter per group, set back to 0 by it) makes h for the 32 e and its
+// q8_1 block. sd (rank floats) is made q8_1 in each block. scale: 1/HC, or 1 when the norm weights already hold it.
+constexpr int MIX_NW = 8, MIX_RPW = 32 / MIX_NW;
 template <ggml_type T>
-static __global__ void __launch_bounds__(512) k_hcmix(const void * up, int64_t srb, const float * sd, int rank, const float * xn, float * h,
-                                                      block_q8_1 * hq, int E, int HC, int WPC, float scale) {
+static __global__ void __launch_bounds__(MIX_NW * WS) k_hcmix(const void * up, int64_t srb, const float * sd, int rank, const float * xn,
+                                                             float * gbuf, int * cnt, float * h, block_q8_1 * hq, int E, int HC, float scale) {
     extern __shared__ char dyn[];
     block_q8_1 * yq = (block_q8_1 *) dyn;                  // rank / 32 blocks
-    float * g = (float *) (yq + rank / QK8_1);             // [HC][32]
-    const int lane = threadIdx.x % WS, wid = threadIdx.x / WS, nw = blockDim.x / WS;
-    for (int b = wid; b < rank / QK8_1; b += nw) q81_store(yq + b, sd[b * QK8_1 + lane]);
+    __shared__ int last;
+    const int lane = threadIdx.x % WS, wid = threadIdx.x / WS;
+    for (int b = wid; b < rank / QK8_1; b += MIX_NW) q81_store(yq + b, sd[b * QK8_1 + lane]);
     __syncthreads();
-    const int k = wid / WPC, sub = wid % WPC, rpw = 32 / WPC;
-    const int e0 = blockIdx.x * 32 + sub * rpw;
+    const int grp = blockIdx.x, k = blockIdx.y;
+    const int e0 = grp * 32 + wid * MIX_RPW;
     constexpr int qk = qt<T>::qk, qi = qt<T>::qi, vdr = qt<T>::vdr, lpb = qi / vdr, bpi = WS / lpb;
     const int bpr = rank / qk, kqs = vdr * (lane % lpb);
-    float acc[MIX_RPW_MAX];
+    float acc[MIX_RPW];
 #pragma unroll
-    for (int i = 0; i < MIX_RPW_MAX; ++i) acc[i] = 0.0f;
+    for (int i = 0; i < MIX_RPW; ++i) acc[i] = 0.0f;
     for (int kbx = lane / lpb; kbx < bpr; kbx += bpi) {
         const block_q8_1 * y = yq + kbx * (qk / QK8_1);
 #pragma unroll
-        for (int i = 0; i < MIX_RPW_MAX; ++i)
-            if (i < rpw) acc[i] += qt<T>::dot(up, y, (int) (((int64_t) k * E + e0 + i) * srb + kbx), kqs);
+        for (int i = 0; i < MIX_RPW; ++i) acc[i] += qt<T>::dot(up, y, (int) (((int64_t) k * E + e0 + i) * srb + kbx), kqs);
     }
 #pragma unroll
-    for (int i = 0; i < MIX_RPW_MAX; ++i) {
-        if (i >= rpw) break;
+    for (int i = 0; i < MIX_RPW; ++i) {
         const float v = wsum(acc[i]);
-        if (lane == 0) g[k * 32 + sub * rpw + i] = sigm_f(v);
+        if (lane == 0) gbuf[(int64_t) k * E + e0 + i] = sigm_f(v);
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        last = atomicAdd(cnt + grp, 1) == HC - 1;
+        if (last) cnt[grp] = 0;
     }
     __syncthreads();
-    if (wid == 0) {
-        const int e = blockIdx.x * 32 + lane;
-        float s = 0.0f;
-        for (int kk = 0; kk < HC; ++kk) s += g[kk * 32 + lane] * xn[(int64_t) kk * E + e];
-        s *= scale;
-        h[e] = s;
-        q81_store(hq + e / QK8_1, s);
-    }
+    if (!last || wid != 0) return;
+    __threadfence();
+    const int e = grp * 32 + lane;
+    float s = 0.0f;
+    for (int kk = 0; kk < HC; ++kk) s += ((volatile float *) gbuf)[(int64_t) kk * E + e] * xn[(int64_t) kk * E + e];
+    s *= scale;
+    h[e] = s;
+    q81_store(hq + e / QK8_1, s);
 }
 
 // ---- Gated DeltaNet, one token ----
@@ -695,48 +705,45 @@ static __global__ void __launch_bounds__(256) k_attcomb(const float * part_o, co
 }
 
 // ---- the router: softmax over the experts, the top n_used, their weights (renormed, scaled) ----
-static __global__ void __launch_bounds__(256) k_topk(const float * logits, int ne, int nu, int renorm, float wscale, int * sel, float * wsel) {
-    __shared__ float pr[1024];
-    __shared__ float scratch[32];
-    __shared__ float bv[32];
-    __shared__ int   bi[32];
+// One warp: each lane holds n_expert / 32 probabilities in registers, so the softmax and each round of picking the
+// largest are shuffles only (no block-wide waits).
+constexpr int TOPK_PER = 32;                               // up to 1024 experts
+static __global__ void __launch_bounds__(32) k_topk(const float * logits, int ne, int nu, int renorm, float wscale, int * sel, float * wsel) {
+    const int lane = threadIdx.x;
+    float v[TOPK_PER];
     float mx = -INFINITY;
-    for (int i = threadIdx.x; i < ne; i += blockDim.x) mx = fmaxf(mx, logits[i]);
+#pragma unroll
+    for (int i = 0; i < TOPK_PER; ++i) { const int e = i * WS + lane; v[i] = e < ne ? logits[e] : -INFINITY; mx = fmaxf(mx, v[i]); }
     mx = wmax(mx);
-    if (threadIdx.x % WS == 0) scratch[threadIdx.x / WS] = mx;
-    __syncthreads();
-    mx = -INFINITY;
-    for (int w = 0; w < (int) blockDim.x / WS; ++w) mx = fmaxf(mx, scratch[w]);
-    __syncthreads();
     float s = 0.0f;
-    for (int i = threadIdx.x; i < ne; i += blockDim.x) { const float e = expf(logits[i] - mx); pr[i] = e; s += e; }
-    s = bsum(s, scratch);
-    for (int i = threadIdx.x; i < ne; i += blockDim.x) pr[i] /= s;
-    __syncthreads();
-    __shared__ float wv[64];
-    for (int j = 0; j < nu; ++j) {                         // n_used rounds of the largest left
-        float best = -1.0f; int at = 0;
-        for (int i = threadIdx.x; i < ne; i += blockDim.x) if (pr[i] > best) { best = pr[i]; at = i; }
+#pragma unroll
+    for (int i = 0; i < TOPK_PER; ++i) { const int e = i * WS + lane; v[i] = e < ne ? expf(v[i] - mx) : -1.0f; s += e < ne ? v[i] : 0.0f; }
+    s = wsum(s);
+    const float inv = 1.0f / s;
+#pragma unroll
+    for (int i = 0; i < TOPK_PER; ++i) if (v[i] >= 0.0f) v[i] *= inv;
+    float wv[16];
+    int   at[16];
+    for (int j = 0; j < nu; ++j) {
+        float best = -1.0f; int bi = 0x7fffffff;
+#pragma unroll
+        for (int i = 0; i < TOPK_PER; ++i) if (v[i] > best) { best = v[i]; bi = i * WS + lane; }
         for (int o = WS / 2; o > 0; o >>= 1) {
             const float ob = __shfl_xor_sync(0xffffffff, best, o, WS);
-            const int   oa = __shfl_xor_sync(0xffffffff, at, o, WS);
-            if (ob > best || (ob == best && oa < at)) { best = ob; at = oa; }
+            const int   oi = __shfl_xor_sync(0xffffffff, bi, o, WS);
+            if (ob > best || (ob == best && oi < bi)) { best = ob; bi = oi; }
         }
-        if (threadIdx.x % WS == 0) { bv[threadIdx.x / WS] = best; bi[threadIdx.x / WS] = at; }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            best = bv[0]; at = bi[0];
-            for (int w = 1; w < (int) blockDim.x / WS; ++w)
-                if (bv[w] > best || (bv[w] == best && bi[w] < at)) { best = bv[w]; at = bi[w]; }
-            sel[j] = at; wv[j] = best; pr[at] = -2.0f;
+        wv[j] = best; at[j] = bi;
+        if (bi % WS == lane) {
+#pragma unroll
+            for (int i = 0; i < TOPK_PER; ++i) if (i == bi / WS) v[i] = -2.0f;
         }
-        __syncthreads();
     }
-    if (threadIdx.x == 0) {
+    if (lane == 0) {
         float sum = 0.0f;
         for (int j = 0; j < nu; ++j) sum += wv[j];
         const float div = renorm ? fmaxf(sum, 6.103515625e-5f) : 1.0f;
-        for (int j = 0; j < nu; ++j) wsel[j] = wv[j] / div * wscale;
+        for (int j = 0; j < nu; ++j) { sel[j] = at[j]; wsel[j] = wv[j] / div * wscale; }
     }
 }
 
@@ -892,14 +899,14 @@ struct Engine {
     int steps = 0;
 
     // working memory on the card
-    float *X = nullptr, *xn = nullptr, *sd = nullptr, *inj = nullptr, *h = nullptr;
+    float *X = nullptr, *gmix = nullptr, *xn = nullptr, *sd = nullptr, *inj = nullptr, *h = nullptr;
     float *proj = nullptr, *dno = nullptr, *ba = nullptr, *dq = nullptr, *dk = nullptr, *dv = nullptr, *beta = nullptr, *dec = nullptr;
     float *qg = nullptr, *kk = nullptr, *vv = nullptr, *qbuf = nullptr, *iq = nullptr, *ik = nullptr, *iqbuf = nullptr, *score = nullptr;
     float *part_o = nullptr, *part_m = nullptr, *part_l = nullptr;
     float *rlog = nullptr, *sgraw = nullptr, *wsel = nullptr, *yexp = nullptr, *logits = nullptr, *pkey = nullptr, *pval = nullptr;
     float *embd = nullptr, *ple = nullptr, *idxk = nullptr;
     block_q8_1 *xq = nullptr, *hq = nullptr, *oq = nullptr, *actq = nullptr, *shq = nullptr;
-    int *sel = nullptr, *qsel = nullptr, *qinfo = nullptr;
+    int *sel = nullptr, *qsel = nullptr, *qinfo = nullptr, *mixcnt = nullptr;
     StepIn * d_step = nullptr;
     std::vector<void *> allocs;
     // pinned host memory: the step's inputs and outputs (the graph copies from and to these)
@@ -968,13 +975,13 @@ struct Engine {
     }
     bool fgemv(Segs p, int type, const char * what) {
         int blocks = 0;
-        for (int i = 0; i < p.n; ++i) { p.start[i] = blocks; blocks += (p.s[i].rows + FG_RPB - 1) / FG_RPB; }
+        for (int i = 0; i < p.n; ++i) { p.start[i] = blocks; blocks += p.s[i].rows; }
         p.start[p.n] = blocks;
         if (blocks == 0) return true;
         switch (type) {
-            case GGML_TYPE_F32:  k_fgemv<float><<<blocks, FG_RPB * WS, 0, stream>>>(p); break;
-            case GGML_TYPE_F16:  k_fgemv<half><<<blocks, FG_RPB * WS, 0, stream>>>(p); break;
-            case GGML_TYPE_BF16: k_fgemv<nv_bfloat16><<<blocks, FG_RPB * WS, 0, stream>>>(p); break;
+            case GGML_TYPE_F32:  k_fgemv<float><<<blocks, FG_NW * WS, 0, stream>>>(p); break;
+            case GGML_TYPE_F16:  k_fgemv<half><<<blocks, FG_NW * WS, 0, stream>>>(p); break;
+            case GGML_TYPE_BF16: k_fgemv<nv_bfloat16><<<blocks, FG_NW * WS, 0, stream>>>(p); break;
             default: return fail(std::string(what) + ": weight type " + ggml_type_name((ggml_type) type) + " isn't read by the engine");
         }
         return check(what);
@@ -1028,11 +1035,9 @@ struct Engine {
             if (inject) l.push_back({mx.inj, seg(mx.inj, EPI_SIG2, inj, s)});
         }
         if (!products(l, xq, xn, HC * E, what)) return false;
-        const size_t smem = (size_t) (rank / QK8_1) * sizeof(block_q8_1) + (size_t) HC * 32 * sizeof(float);
-        int wpc = 1;                                       // warps a copy: as many as fit in 512 threads (a power of 2)
-        while (HC * wpc * 2 <= 16 && wpc < 32) wpc *= 2;
+        const size_t smem = (size_t) (rank / QK8_1) * sizeof(block_q8_1);
         switch (mx.up.type) {
-#define X(T) case T: k_hcmix<T><<<E / 32, HC * wpc * WS, smem, stream>>>(mx.up.data, srb_of(mx.up), sd, rank, xn, h, hq, E, HC, wpc, s); break;
+#define X(T) case T: k_hcmix<T><<<dim3(E / 32, HC), MIX_NW * WS, smem, stream>>>(mx.up.data, srb_of(mx.up), sd, rank, xn, gmix, mixcnt, h, hq, E, HC, s); break;
             TLM_QTYPES(X)
 #undef X
             default: return fail(std::string(what) + ": the mixer's up weights are " + ggml_type_name((ggml_type) mx.up.type));
@@ -1137,7 +1142,7 @@ struct Engine {
                 std::vector<std::pair<ggml_tlm_mat, Seg>> l = {{L.router, seg(L.router, EPI_STORE, rlog)}};
                 if (L.gate_inp_s.data) l.push_back({L.gate_inp_s, seg(L.gate_inp_s, EPI_STORE, sgraw)});
                 if (!products(l, hq, h, E, "router")) return false;
-                k_topk<<<1, 256, 0, stream>>>(rlog, m.n_expert, m.n_expert_used, m.expert_renorm,
+                k_topk<<<1, 32, 0, stream>>>(rlog, m.n_expert, m.n_expert_used, m.expert_renorm,
                                               m.expert_scale != 0.0f ? m.expert_scale : 1.0f, sel, wsel);
                 if (!check("router")) return false;
                 const int F = m.n_ff_exp, NU = m.n_expert_used;
@@ -1255,7 +1260,7 @@ struct Engine {
         const int64_t projn = std::max<int64_t>((int64_t) CD + S * Hv, 1);
         const int nq = m.n_head * hd;
         const int on_n = std::max(S * Hv, nq);
-        bool ok = dalloc(X, (size_t) HC * E * 4) && dalloc(xn, (size_t) HC * E * 4) && dalloc(xq, (size_t) HC * E / QK8_1 * sizeof(block_q8_1)) &&
+        bool ok = dalloc(X, (size_t) HC * E * 4) && dalloc(gmix, (size_t) HC * E * 4) && dalloc(mixcnt, (size_t) (E / 32) * 4) && dalloc(xn, (size_t) HC * E * 4) && dalloc(xq, (size_t) HC * E / QK8_1 * sizeof(block_q8_1)) &&
                   dalloc(sd, (size_t) m.hc_rank * 4) && dalloc(inj, 64) && dalloc(h, (size_t) E * 4) && dalloc(hq, (size_t) E / QK8_1 * sizeof(block_q8_1)) &&
                   dalloc(proj, (size_t) projn * 4) && dalloc(dno, (size_t) S * Hv * 4) && dalloc(ba, (size_t) 2 * Hv * 4) && dalloc(dq, (size_t) S * Hk * 4) && dalloc(dk, (size_t) S * Hk * 4) &&
                   dalloc(dv, (size_t) S * Hv * 4) && dalloc(beta, (size_t) Hv * 4) && dalloc(dec, (size_t) Hv * 4) &&
