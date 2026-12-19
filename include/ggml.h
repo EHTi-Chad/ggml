@@ -2745,6 +2745,12 @@ extern "C" {
     // weighted sum to `out` and sets `done` to `posted`; GGML_OP_MOE_WAIT waits for that and reads `out`.
     // POST's result: each pick's place among the experts in VRAM (map_hot[pick]), made distinct per token (a pick
     // that lives in RAM points at the VRAM part's zero expert, repeats at unused experts: their weight is 0 there).
+    //
+    // TIERLM_MAILBOX_HOT=1 opts into a faster CUDA mailbox protocol. For a single token with a map and up to
+    // 256 picks, if every pick lives in VRAM, POST can leave x and w unchanged and WAIT can return zeros before
+    // the worker acknowledges the post. The worker must decide which picks live in RAM from the original IDs
+    // before reading x or w and acknowledge every post. Allow only one outstanding post per mailbox and drain
+    // the worker before reusing or freeing the mailbox, maps, or graph, even after GPU synchronization.
     struct ggml_moe_mailbox {
         volatile uint32_t posted;               // written by POST (after the data)
         uint32_t          pad0[15];
@@ -2776,7 +2782,8 @@ extern "C" {
             int                   n_hot,
             struct ggml_moe_mailbox * mb);
 
-    // waits for the worker's answer to `post` (its result: the RAM experts' weighted sum), f32 [out_dim, n_tok]
+    // Returns the RAM experts' weighted sum, f32 [out_dim, n_tok]. See TIERLM_MAILBOX_HOT above for when
+    // this can complete before the worker's answer.
     GGML_API struct ggml_tensor * ggml_moe_wait(
             struct ggml_context * ctx,
             struct ggml_tensor  * post,

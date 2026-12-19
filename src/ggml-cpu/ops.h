@@ -26,6 +26,12 @@ static const size_t CACHE_LINE_SIZE_F32 = CACHE_LINE_SIZE/sizeof(float);
 extern "C" {
 #endif
 
+// Optional CPU registry entry for one Gemma 4 token. Negative IDs skip VRAM picks. A false result
+// leaves out untouched so the caller can run the normal graph. Input and output each have 2816 floats.
+bool tierlm_gemma_moe_step(const struct ggml_tensor * gate_up, const struct ggml_tensor * down,
+                            const float * x, const int32_t * ids, const float * weights,
+                            int n_used, int n_threads, float * out);
+
 size_t tierlm_fa_grouped_wsize(const struct ggml_tensor * dst, int nth);   // (tierlm: CPU attention for a few queries)
 
 void ggml_compute_forward_dup(const struct ggml_compute_params * params, struct ggml_tensor * dst);
