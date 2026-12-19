@@ -1450,6 +1450,25 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
+    // (tierlm) Inputs quantized to q8_1 for mul_mat_vec_q, kept for the rest of the graph: the next product that reads
+    // the same input (same memory, same row length and rows, contiguous) reuses it instead of quantizing again. An entry
+    // goes as soon as a node writes over its input (see ggml_cuda_graph_evaluate_and_capture), and all go at each graph.
+    // The same kernel makes the same bytes, so the products are unchanged. GGML_CUDA_NO_Q8_CACHE=1: off.
+    struct q8_cache_t {
+        static constexpr int    N    = 16;
+        static constexpr size_t SLOT = 256 * 1024;
+        struct E { const void * data = nullptr; int64_t ne10 = 0, nrows = 0; size_t bytes = 0; cudaStream_t st = nullptr; bool valid = false; };
+        char * buf  = nullptr;
+        E      e[N];
+        int    next = 0;
+        bool   ok   = false;                 // usable for the node being computed (one stream, not concurrent)
+        int    last = 0;                     // nodes before this one were checked against the entries
+        void reset() { for (E & x : e) x.valid = false; next = 0; last = 0; }
+        void invalidate(const char * lo, const char * hi) {
+            for (E & x : e) if (x.valid && (const char *) x.data < hi && lo < (const char *) x.data + x.ne10 * x.nrows * 4) x.valid = false;
+        }
+    } q8c;
+
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

@@ -746,6 +746,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    if (q8c.buf != nullptr) {
+        CUDA_CHECK(cudaFree(q8c.buf));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -4777,6 +4780,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 prev_i = i;
 
+                // (tierlm, see q8_cache_t) what the nodes since the last check wrote no longer matches a kept input
+                for (int j = cuda_ctx->q8c.last; j < i; ++j) {
+                    const ggml_tensor * w = cgraph->nodes[j];
+                    if (w->data && !ggml_cuda_is_view_or_noop(w)) cuda_ctx->q8c.invalidate((const char *) w->data, (const char *) w->data + ggml_nbytes(w));
+                }
+                cuda_ctx->q8c.last = i;
+                cuda_ctx->q8c.ok = cuda_ctx->q8c.buf != nullptr && !is_concurrent_event_active && cuda_ctx->curr_stream_no == 0;
+
                 if (ggml_cuda_is_view_or_noop(node)) {
                     continue;
                 }
@@ -4930,6 +4941,20 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+
+    {   // (tierlm, see q8_cache_t) its buffer made before any capture; the entries start empty each graph
+        static const bool no_q8c = ggml_cuda_env_flag("GGML_CUDA_NO_Q8_CACHE");
+        if (!no_q8c && cuda_ctx->q8c.buf == nullptr) {
+            void * b = nullptr;
+            if (cudaMalloc(&b, ggml_backend_cuda_context::q8_cache_t::N * ggml_backend_cuda_context::q8_cache_t::SLOT) == cudaSuccess) {
+                cuda_ctx->q8c.buf = (char *) b;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        cuda_ctx->q8c.reset();
+        cuda_ctx->q8c.ok = false;
+    }
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
