@@ -60,6 +60,16 @@ static __device__ __forceinline__ float bsum(float v, float * scratch) {
     return wsum(t);
 }
 
+static __device__ __forceinline__ float bmax(float v, float * scratch) {
+    const int lane = threadIdx.x % WS, w = threadIdx.x / WS, nw = (blockDim.x + WS - 1) / WS;
+    v = wmax(v);
+    __syncthreads();
+    if (lane == 0) scratch[w] = v;
+    __syncthreads();
+    float t = lane < nw ? scratch[lane] : -INFINITY;
+    return wmax(t);
+}
+
 // ---- the weight formats: ggml's per-block dot product with q8_1 activations ----
 typedef float (*vdot_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
 
@@ -230,7 +240,6 @@ static __global__ void __launch_bounds__(NW * WS) k_qgemv(const Segs p) {
         y = yq;
     }
     const bool dnc = s.epi == EPI_DNCONV && row < p.cd;
-    const bool inj = s.epi == EPI_INJECT && ks == 1;
     float pre[2 * DN_KC_MAX];
     if (dnc && threadIdx.x == 0) {                         // the convolution's numbers, read while the row's dot runs
 #pragma unroll
@@ -239,22 +248,11 @@ static __global__ void __launch_bounds__(NW * WS) k_qgemv(const Segs p) {
             pre[DN_KC_MAX + k] = k < p.kc - 1 ? p.cst[(int64_t) row * (p.kc - 1) + k] : 0.0f;
         }
     }
-    if (inj && threadIdx.x == 0) {                         // the copies' numbers and their shares, the same way
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            pre[k] = k < p.HC ? p.X[(int64_t) k * p.E + row] : 0.0f;
-            pre[8 + k] = k < p.HC ? p.inj[k] : 0.0f;
-        }
-    }
     const int bpr = p.k / qt<T>::qk / ks, kb0 = part * bpr;
     const float v = block_row_dot<T, NW>(s.w, s.srb, row, bpr, y + kb0 * (qt<T>::qk / QK8_1), sm, kb0);
     if (threadIdx.x == 0) {
         if (dnc) dnconv_row(p, row, v, pre);
-        else if (inj) {
-            const float t = v * s.scale;
-#pragma unroll
-            for (int k = 0; k < 8; ++k) if (k < p.HC) p.X[(int64_t) k * p.E + row] = pre[k] + t * 2.0f * sigm_f(pre[8 + k]);
-        } else epi_row(p, s, row, v);
+        else epi_row(p, s, row, v);
     }
 }
 
@@ -314,6 +312,35 @@ static __device__ void topk_warp(const TopkP & t) {
 template <int TOPK_PER>
 static __global__ void __launch_bounds__(32) k_topk(const TopkP t) { topk_warp<TOPK_PER>(t); }
 
+// The same with a whole block (ne <= 1024): softmax by block sums; each expert's rank is how many beat it (ties: the
+// lower index first, as above), so the picks come out in order with no rounds of shuffles.
+static __device__ void topk_block(const TopkP & t) {
+    __shared__ float lv[1024];
+    __shared__ float scratch[32];
+    __shared__ float sp[16];
+    const int n = t.ne, tid = threadIdx.x, nt = blockDim.x;
+    float mx = -INFINITY;
+    for (int i = tid; i < n; i += nt) { const float v = ((const volatile float *) t.logits)[i]; lv[i] = v; mx = fmaxf(mx, v); }
+    mx = bmax(mx, scratch);
+    float s = 0.0f;
+    for (int i = tid; i < n; i += nt) s += expf(lv[i] - mx);
+    s = bsum(s, scratch);
+    for (int i = tid; i < n; i += nt) {
+        const float v = lv[i];
+        int rank = 0;
+#pragma unroll 8
+        for (int j = 0; j < n; ++j) { const float u = lv[j]; rank += (u > v) | ((u == v) & (j < i)); }
+        if (rank < t.nu) { sp[rank] = expf(v - mx) / s; t.sel[rank] = i; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int j = 0; j < t.nu; ++j) sum += sp[j];
+        const float div = t.renorm ? fmaxf(sum, 6.103515625e-5f) : 1.0f;
+        for (int j = 0; j < t.nu; ++j) t.wsel[j] = sp[j] / div * t.wscale;
+    }
+}
+
 template <typename W, bool TK>
 static __global__ void __launch_bounds__(FG_NW * WS) k_fgemv(const Segs p, const TopkP t) {
     __shared__ float sm[FG_NW];
@@ -347,9 +374,9 @@ static __global__ void __launch_bounds__(FG_NW * WS) k_fgemv(const Segs p, const
         __shared__ bool last;
         if (tid == 0) { __threadfence(); last = atomicAdd(t.cnt, 1) == t.blocks - 1; }
         __syncthreads();
-        if (last && tid < WS) {
+        if (last) {
             __threadfence();
-            if (t.ne <= 8 * WS) topk_warp<8>(t); else topk_warp<32>(t);
+            topk_block(t);
             if (tid == 0) *t.cnt = 0;
         }
     }
@@ -859,11 +886,10 @@ static __global__ void __launch_bounds__(256) k_attcomb(const float * part_o, co
 // One warp: each lane holds n_expert / 32 probabilities in registers, so the softmax and each round of picking the
 // largest are shuffles only (no block-wide waits).
 // ---- the chosen experts' gate and up, silu(gate) x up, as q8_1 ----
-// blockIdx.y: the pick; blockIdx.x: 8 of its F rows, a warp a row (its gate and up dots in one loop, loads together).
-// Small blocks so every SM gets work. silu(gate) up goes to actf; the last of a 32-row group's 4 blocks (a counter
-// per group, set back to 0 by it) makes the group's q8_1 block. gate_up (one tensor: gate rows then up rows) or gate
-// and up apart. Each pick's scale (NVFP4 files) times gate and up.
-constexpr int GU_RB = 2, GU_WPR = 4;              // rows a block, warps a row
+// blockIdx.y: the pick; blockIdx.x: 32 of its F rows, a warp a row (gate then up), so the block makes one q8_1 block.
+// (Measured: smaller blocks, or 4 warps a row, were slower.) gate_up (one tensor: gate rows then up rows) or gate and
+// up apart. Each pick's scale (NVFP4 files) times gate and up.
+constexpr int GU_RB = 32;                          // rows a block (a warp each: its gate and up), one q8_1 block
 struct ExpP {
     const void * gu; int64_t gu_srb, gu_sexp;   // in blocks: a row, an expert
     const void * g;  int64_t g_srb, g_sexp;
@@ -871,58 +897,35 @@ struct ExpP {
     const float * sc_gu, * sc_g, * sc_u;
     const block_q8_1 * hq;
     const int * sel;            // null: one "expert" at offset 0
-    float * actf;               // [picks][F]
-    int * cnt;                  // [picks][F / 32]
     block_q8_1 * actq;          // [picks][F / 32]
     int F, K;
 };
 
 template <ggml_type T>
-static __global__ void __launch_bounds__(GU_RB * GU_WPR * WS) k_expgu(const ExpP p) {
-    constexpr int qk = qt<T>::qk, qi = qt<T>::qi, vdr = qt<T>::vdr, lpb = qi / vdr, bpi = GU_WPR * WS / lpb;
-    __shared__ int last;
-    __shared__ float red[GU_RB][GU_WPR][2];
-    const int j = blockIdx.y;
+static __global__ void __launch_bounds__(1024) k_expgu(const ExpP p) {
+    __shared__ float a[32];
+    const int j = blockIdx.y, f0 = blockIdx.x * 32;
     const int e = p.sel ? p.sel[j] : 0;
-    const int lane = threadIdx.x % WS, wk = threadIdx.x / WS;
-    const int rr = wk / GU_WPR, t = threadIdx.x % (GU_WPR * WS);  // the block's row, the thread's place in it
-    const int f = blockIdx.x * GU_RB + rr;
-    const int bpr = p.K / qk, kqs = vdr * (t % lpb);
-    const void * wg, * wu;
-    int64_t bg, bu;                                         // the two rows' first blocks
+    const int lane = threadIdx.x % WS, wk = threadIdx.x / WS;       // 32 warps: warp wk takes row f0 + wk
+    const int bpr = p.K / qt<T>::qk;
+    const int f = f0 + wk;
+    float gv, uv;
     if (p.gu) {
-        const int64_t r0 = (int64_t) e * p.gu_sexp / p.gu_srb;
-        wg = wu = p.gu; bg = (r0 + f) * p.gu_srb; bu = (r0 + p.F + f) * p.gu_srb;
+        const int64_t r0 = (int64_t) e * p.gu_sexp / p.gu_srb;       // (rows of the whole tensor: expert e's first)
+        gv = warp_row_dot<T>(p.gu, p.gu_srb, r0 + f, bpr, p.hq, lane);
+        uv = warp_row_dot<T>(p.gu, p.gu_srb, r0 + p.F + f, bpr, p.hq, lane);
+        gv = wsum(gv); uv = wsum(uv);
+        if (p.sc_gu) { gv *= p.sc_gu[e]; uv *= p.sc_gu[e]; }
     } else {
-        wg = p.g; bg = ((int64_t) e * p.g_sexp / p.g_srb + f) * p.g_srb;
-        wu = p.u; bu = ((int64_t) e * p.u_sexp / p.u_srb + f) * p.u_srb;
+        gv = warp_row_dot<T>(p.g, p.g_srb, (int64_t) e * p.g_sexp / p.g_srb + f, bpr, p.hq, lane);
+        uv = warp_row_dot<T>(p.u, p.u_srb, (int64_t) e * p.u_sexp / p.u_srb + f, bpr, p.hq, lane);
+        gv = wsum(gv); uv = wsum(uv);
+        if (p.sc_g) gv *= p.sc_g[e];
+        if (p.sc_u) uv *= p.sc_u[e];
     }
-    float gv = 0.0f, uv = 0.0f;
-    for (int kbx = t / lpb; kbx < bpr; kbx += bpi) {
-        const block_q8_1 * y = p.hq + kbx * (qk / QK8_1);
-        gv += qt<T>::dot(wg, y, (int) (bg + kbx), kqs);
-        uv += qt<T>::dot(wu, y, (int) (bu + kbx), kqs);
-    }
-    gv = wsum(gv); uv = wsum(uv);
-    if (lane == 0) { red[rr][wk % GU_WPR][0] = gv; red[rr][wk % GU_WPR][1] = uv; }
+    if (lane == 0) a[wk] = silu_f(gv) * uv;
     __syncthreads();
-    if (t == 0) {
-        gv = 0.0f; uv = 0.0f;
-        for (int w = 0; w < GU_WPR; ++w) { gv += red[rr][w][0]; uv += red[rr][w][1]; }
-    }
-    if (p.gu) { if (p.sc_gu) { gv *= p.sc_gu[e]; uv *= p.sc_gu[e]; } }
-    else { if (p.sc_g) gv *= p.sc_g[e]; if (p.sc_u) uv *= p.sc_u[e]; }
-    if (t == 0) p.actf[(int64_t) j * p.F + f] = silu_f(gv) * uv;
-    __threadfence();
-    __syncthreads();
-    int * c = p.cnt + (int64_t) j * (p.F / QK8_1) + (blockIdx.x * GU_RB) / QK8_1;
-    if (threadIdx.x == 0) last = atomicAdd(c, 1) == QK8_1 / GU_RB - 1;
-    __syncthreads();
-    if (!last || wk != 0) return;
-    __threadfence();
-    const int g0 = (blockIdx.x * GU_RB) / QK8_1 * QK8_1;
-    q81_store(p.actq + (int64_t) j * (p.F / QK8_1) + g0 / QK8_1, ((const volatile float *) p.actf)[(int64_t) j * p.F + g0 + lane]);
-    if (lane == 0) *c = 0;
+    if (wk == 0) q81_store(p.actq + (int64_t) j * (p.F / QK8_1) + f0 / QK8_1, a[lane]);
 }
 
 // ---- the chosen experts' down products, weighted and summed: y[r] ----
@@ -1036,8 +1039,37 @@ static __global__ void k_to_f32(const W * src, float * dst, int64_t n) {
 
 // ================================ the host side ================================
 
+// ---- the next layer's small weights pulled into L2 on a side stream, while this layer runs ----
+// (The mixers, the out product, the router and the shared expert: their kernels are short and wait on DRAM; read from
+// L2 they're quicker. prefetch.global.L2 only hints, so nothing waits on it. Not on AMD.)
+constexpr int PF_MAX = 14;
+struct PfP {
+    const char * p[PF_MAX];
+    long long off[PF_MAX + 1];  // prefix sums of the ranges' bytes
+    int n;
+};
+static __global__ void __launch_bounds__(256) k_l2pf(const PfP q) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const long long total = q.off[q.n], step = (long long) gridDim.x * blockDim.x * 128;
+    int j = 0;
+    for (long long i = ((long long) blockIdx.x * blockDim.x + threadIdx.x) * 128; i < total; i += step) {
+        while (i >= q.off[j + 1]) ++j;
+        const char * a = q.p[j] + (i - q.off[j]);
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(a));
+    }
+#endif
+}
+
 // TIERLM_ENGINE_FUSE=0: the router's expert picks and the shared expert's branch as plain steps (to compare)
 static bool fuse_on() { static const bool on = [] { const char * e = getenv("TIERLM_ENGINE_FUSE"); return !(e && e[0] == '0'); }(); return on; }
+// TIERLM_ENGINE_PREFETCH=0: no L2 prefetch of the next layer's small weights
+static bool prefetch_on() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return false;
+#else
+    static const bool on = [] { const char * e = getenv("TIERLM_ENGINE_PREFETCH"); return !(e && e[0] == '0'); }(); return on;
+#endif
+}
 static int64_t srb_of(const ggml_tlm_mat & m) { return (int64_t) (m.nb1 / ggml_type_size((ggml_type) m.type)); }
 
 struct Engine {
@@ -1045,6 +1077,8 @@ struct Engine {
     cudaStream_t stream = nullptr;
     cudaStream_t side = nullptr;     // the shared expert runs here, alongside the router and the experts
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
+    cudaStream_t pfs = nullptr;      // the L2 prefetch of the next layer's small weights
+    cudaEvent_t ev_pf = nullptr, ev_pfj = nullptr;
     ggml_tlm_model m{};
     std::vector<ggml_tlm_layer> layers;
     std::string err;
@@ -1061,10 +1095,10 @@ struct Engine {
     float *proj = nullptr, *dno = nullptr, *ba = nullptr, *dq = nullptr, *dk = nullptr, *dv = nullptr, *beta = nullptr, *dec = nullptr, *dcv = nullptr;
     float *qg = nullptr, *kk = nullptr, *vv = nullptr, *qbuf = nullptr, *iq = nullptr, *ik = nullptr, *iqbuf = nullptr, *score = nullptr;
     float *part_o = nullptr, *part_m = nullptr, *part_l = nullptr;
-    float *rlog = nullptr, *shg = nullptr, *shu = nullptr, *sgraw = nullptr, *wsel = nullptr, *yexp = nullptr, *ysh = nullptr, *actf = nullptr, *logits = nullptr, *pkey = nullptr, *pval = nullptr;
+    float *rlog = nullptr, *shg = nullptr, *shu = nullptr, *sgraw = nullptr, *wsel = nullptr, *yexp = nullptr, *ysh = nullptr, *logits = nullptr, *pkey = nullptr, *pval = nullptr;
     float *embd = nullptr, *ple = nullptr, *idxk = nullptr;
     block_q8_1 *xq = nullptr, *hq = nullptr, *oq = nullptr, *actq = nullptr, *shq = nullptr;
-    int *sel = nullptr, *qsel = nullptr, *qinfo = nullptr, *mixcnt = nullptr, *tkcnt = nullptr, *dncnt = nullptr, *gucnt = nullptr;
+    int *sel = nullptr, *qsel = nullptr, *qinfo = nullptr, *mixcnt = nullptr, *tkcnt = nullptr, *dncnt = nullptr;
     StepIn * d_step = nullptr;
     std::vector<void *> allocs;
     // pinned host memory: the step's inputs and outputs (the graph copies from and to these)
@@ -1096,6 +1130,9 @@ struct Engine {
         if (ev_fork) cudaEventDestroy(ev_fork);
         if (ev_join) cudaEventDestroy(ev_join);
         if (side) cudaStreamDestroy(side);
+        if (ev_pf) cudaEventDestroy(ev_pf);
+        if (ev_pfj) cudaEventDestroy(ev_pfj);
+        if (pfs) cudaStreamDestroy(pfs);
         if (stream) cudaStreamDestroy(stream);
     }
 
@@ -1233,7 +1270,7 @@ struct Engine {
 
     bool gu_launch(int type, dim3 grid, const ExpP & p, const char * what) {
         switch (type) {
-#define X(T) case T: k_expgu<T><<<grid, GU_RB * GU_WPR * WS, 0, stream>>>(p); break;
+#define X(T) case T: k_expgu<T><<<grid, GU_RB * WS, 0, stream>>>(p); break;
             TLM_QTYPES(X)
 #undef X
             default: return fail(std::string(what) + ": expert weights of type " + ggml_type_name((ggml_type) type));
@@ -1250,6 +1287,31 @@ struct Engine {
         return check(what);
     }
 
+    // the L2 prefetch of layer li's small weights, on pfs (forked from the main stream here)
+    bool prefetch_layer(int li) {
+        const ggml_tlm_layer & L = layers[li];
+        PfP q{};
+        long long tot = 0;
+        auto add = [&](const ggml_tlm_mat & w) {
+            if (!w.data || q.n >= PF_MAX) return;
+            q.p[q.n] = (const char *) w.data; q.off[q.n] = tot; tot += (long long) w.ne1 * (long long) w.nb1; ++q.n;
+        };
+        for (const ggml_tlm_mixer * mx : {&L.mix_attn, &L.mix_ffn}) {
+            if (mx->di.data) add(mx->di); else { add(mx->down); add(mx->inj); }
+            add(mx->up);
+        }
+        add(L.kind == GGML_TLM_DELTANET ? L.ssm_out : L.wo);
+        add(L.router); add(L.gate_inp_s); add(L.gate_s); add(L.up_s); add(L.down_s);
+        q.off[q.n] = tot;
+        if (q.n == 0) return true;
+        cudaEventRecord(ev_pf, stream);
+        cudaStreamWaitEvent(pfs, ev_pf, 0);
+        k_l2pf<<<128, 256, 0, pfs>>>(q);
+        pf_used = true;
+        return check("prefetch");
+    }
+    bool pf_used = false;
+
     // ---- one token, every kernel queued on the stream (recorded once into the graph) ----
     bool record() {
         const int E = m.n_embd, HC = m.hc, S = m.ssm_state, Hk = m.ssm_k_heads, Hv = m.ssm_v_heads;
@@ -1259,8 +1321,12 @@ struct Engine {
         if (m.ple_heads > 0) cudaMemcpyAsync(ple, h_ple, (size_t) m.ple_heads * m.ple_dim * sizeof(float), cudaMemcpyHostToDevice, stream);
         k_embed<<<(E + 255) / 256, 256, 0, stream>>>(X, embd, E, HC);
         if (!check("embedding")) return false;
+        pf_used = false;
+        const bool pf = prefetch_on() && !trace;
+        if (pf && !prefetch_layer(0)) return false;
         for (int li = 0; li < m.n_layer; ++li) {
             const ggml_tlm_layer & L = layers[li];
+            if (pf && li + 1 < m.n_layer && !prefetch_layer(li + 1)) return false;
             if (L.ple_key.data) {                          // the per-layer n-gram embedding
                 const int K = m.ple_heads * m.ple_dim;
                 if (!products({{L.ple_key, seg(L.ple_key, EPI_STORE, pkey)}, {L.ple_value, seg(L.ple_value, EPI_STORE, pval)}},
@@ -1387,7 +1453,7 @@ struct Engine {
                     ep.u = L.up.data; ep.u_srb = (int64_t) L.up.nb1 / bu; ep.u_sexp = (int64_t) L.up.nb2 / bu; ep.sc_u = L.sc_up;
                     et = L.gate.type;
                 }
-                ep.hq = hq; ep.sel = sel; ep.actq = actq; ep.actf = actf; ep.cnt = gucnt; ep.F = F; ep.K = E;
+                ep.hq = hq; ep.sel = sel; ep.actq = actq; ep.F = F; ep.K = E;
                 if (!gu_launch(et, dim3(F / GU_RB, NU), ep, "experts gate/up")) return false;
                 DownP dp{};
                 const int64_t bd = (int64_t) ggml_type_size((ggml_type) L.down.type);
@@ -1418,6 +1484,7 @@ struct Engine {
         if (!mixer(last, false, "last mixer")) return false;
         tr("final", -1, h, E);
         if (!products({{m.head, seg(m.head, EPI_STORE, logits, 1.0f, 0, m.n_vocab)}}, hq, h, E, "output head")) return false;
+        if (pf_used) { cudaEventRecord(ev_pfj, pfs); cudaStreamWaitEvent(stream, ev_pfj, 0); }
         cudaMemcpyAsync(h_logits, logits, (size_t) m.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream);
         if (m.n_qsa > 0) cudaMemcpyAsync(h_idx, idxk, (size_t) m.n_qsa * m.qsa_dim * sizeof(float), cudaMemcpyDeviceToHost, stream);
         return check("step");
@@ -1492,7 +1559,9 @@ struct Engine {
         if (m.head.ne1 < m.n_vocab) return fail("the output head has fewer rows than the vocabulary");
         // ---- working memory ----
         if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess || cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking) != cudaSuccess ||
-            cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming) != cudaSuccess)
+            cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&pfs, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_pf, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_pfj, cudaEventDisableTiming) != cudaSuccess)
             return fail("couldn't make a CUDA stream");
         const int CD = 2 * S * Hk + S * Hv;
         const int64_t projn = std::max<int64_t>((int64_t) CD + S * Hv, 1);
@@ -1511,8 +1580,7 @@ struct Engine {
                   dalloc(part_o, (size_t) m.n_head * ATT_SPLIT * hd * 4) && dalloc(part_m, (size_t) m.n_head * ATT_SPLIT * 4) &&
                   dalloc(part_l, (size_t) m.n_head * ATT_SPLIT * 4) &&
                   dalloc(rlog, (size_t) m.n_expert * 4) && dalloc(shg, (size_t) m.n_ff_shexp * 4) && dalloc(shu, (size_t) m.n_ff_shexp * 4) && dalloc(sgraw, 16) && dalloc(sel, 64) && dalloc(wsel, 64) && dalloc(yexp, (size_t) E * 4) && dalloc(ysh, (size_t) E * 4) &&
-                  dalloc(actq, (size_t) m.n_expert_used * m.n_ff_exp / QK8_1 * sizeof(block_q8_1)) && dalloc(actf, (size_t) m.n_expert_used * m.n_ff_exp * 4) &&
-                  dalloc(gucnt, (size_t) m.n_expert_used * m.n_ff_exp / QK8_1 * 4) &&
+                  dalloc(actq, (size_t) m.n_expert_used * m.n_ff_exp / QK8_1 * sizeof(block_q8_1)) &&
                   dalloc(shq, (size_t) m.n_ff_shexp / QK8_1 * sizeof(block_q8_1)) &&
                   dalloc(logits, (size_t) m.n_vocab * 4) && dalloc(embd, (size_t) E * 4) &&
                   dalloc(ple, (size_t) std::max(1, m.ple_heads * m.ple_dim) * 4) && dalloc(pkey, (size_t) HC * E * 4) && dalloc(pval, (size_t) E * 4) &&
