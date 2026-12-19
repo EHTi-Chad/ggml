@@ -83,7 +83,7 @@ bool ggml_cuda_tq8_supported(const ggml_tensor * src0, const ggml_tensor * src1,
     GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(dst); GGML_UNUSED(cc);
     return false;
 #else
-    static const bool off = getenv("GGML_CUDA_NO_TQ8") != nullptr;
+    static const bool off = getenv("GGML_CUDA_TQ8") == nullptr;   // opt-in: on the RTX 5090 it was no faster than mmvq for one column and slower for 4-8 (kbench)
     if (off || cc < GGML_CUDA_CC_AMPERE || GGML_CUDA_CC_IS_AMD(cc)) {
         return false;
     }
