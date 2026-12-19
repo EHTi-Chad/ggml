@@ -50,6 +50,7 @@ struct ggml_tlm_layer {
     // (F32), dt [Hv], a [Hv] (-exp(A_log)), ssm_norm [S], out [S * Hv -> E]. conv_state [KC - 1, conv_dim] and
     // ssm_state [S, S, Hv] (F32, in VRAM): tierlm's own, read and written in place.
     struct ggml_tlm_mat qkvz, ba, ssm_out;
+    struct ggml_tlm_mat qkv, z, beta, alpha;  // (files that keep them apart: qkv [E -> conv_dim], z, beta [E -> Hv], alpha)
     const float * conv_w;
     const float * dt;
     const float * a;

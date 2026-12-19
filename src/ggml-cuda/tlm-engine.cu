@@ -1024,7 +1024,12 @@ struct Engine {
             }
             if (!mixer(L.mix_attn, true, "attention mixer")) return false;
             if (L.kind == GGML_TLM_DELTANET) {
-                if (!products({{L.qkvz, seg(L.qkvz, EPI_STORE, proj)}, {L.ba, seg(L.ba, EPI_STORE, ba)}}, hq, h, E, "DeltaNet in")) return false;
+                std::vector<std::pair<ggml_tlm_mat, Seg>> l;
+                if (L.qkvz.data) l.push_back({L.qkvz, seg(L.qkvz, EPI_STORE, proj)});
+                else { l.push_back({L.qkv, seg(L.qkv, EPI_STORE, proj)}); l.push_back({L.z, seg(L.z, EPI_STORE, proj + CD)}); }
+                if (L.ba.data) l.push_back({L.ba, seg(L.ba, EPI_STORE, ba)});
+                else { l.push_back({L.beta, seg(L.beta, EPI_STORE, ba)}); l.push_back({L.alpha, seg(L.alpha, EPI_STORE, ba + Hv)}); }
+                if (!products(l, hq, h, E, "DeltaNet in")) return false;
                 k_dnconv<<<CD / S, S, 0, stream>>>(proj, ba, L.conv_w, L.conv_state, L.dt, L.a, dq, dk, dv, beta, dec, S, Hk, Hv, m.ssm_conv, m.rms_eps);
                 if (!check("DeltaNet convolution")) return false;
                 k_dnrec<<<Hv, 256, 0, stream>>>(L.ssm_state, dq, dk, dv, beta, dec, proj + CD, L.ssm_norm, oq, Hk, m.rms_eps, 1);
@@ -1152,7 +1157,9 @@ struct Engine {
                 if (!qk_ok(mx->up, m.hc_rank, "mixer up") || !qtype_ok(mx->up.type)) return fail("a mixer's up weights aren't a block type");
             }
             if (L.kind == GGML_TLM_DELTANET) {
-                if (!qk_ok(L.qkvz, E, "DeltaNet qkvz") || !qk_ok(L.ba, E, "DeltaNet beta/alpha") || !qk_ok(L.ssm_out, S * Hv, "DeltaNet out")) return false;
+                if (L.qkvz.data ? !qk_ok(L.qkvz, E, "DeltaNet qkvz") : (!qk_ok(L.qkv, E, "DeltaNet qkv") || !qk_ok(L.z, E, "DeltaNet gate"))) return false;
+                if (L.ba.data ? !qk_ok(L.ba, E, "DeltaNet beta/alpha") : (!qk_ok(L.beta, E, "DeltaNet beta") || !qk_ok(L.alpha, E, "DeltaNet alpha"))) return false;
+                if (!qk_ok(L.ssm_out, S * Hv, "DeltaNet out")) return false;
                 if (!qtype_ok(L.ssm_out.type)) return fail("DeltaNet's out weights aren't a block type");
                 if (!L.conv_w || !L.dt || !L.a || !L.ssm_norm || !L.conv_state || !L.ssm_state) return fail("a DeltaNet tensor is missing");
             } else {
