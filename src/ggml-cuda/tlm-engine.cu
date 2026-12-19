@@ -688,7 +688,7 @@ static __global__ void __launch_bounds__(256) k_attn(const AttP p) {
 
 // The parts combined, times the head's output gate sigmoid(gate), written as q8_1 (hd threads, one block a head).
 static __global__ void __launch_bounds__(256) k_attcomb(const float * part_o, const float * part_m, const float * part_l,
-                                                        const float * qg, block_q8_1 * oq, int hd) {
+                                                        const float * qg, block_q8_1 * oq, int hd, float * o_out) {
     const int h = blockIdx.x, d = threadIdx.x;
     float M = -INFINITY;
     for (int s = 0; s < ATT_SPLIT; ++s) M = fmaxf(M, part_m[h * ATT_SPLIT + s]);
@@ -701,6 +701,7 @@ static __global__ void __launch_bounds__(256) k_attcomb(const float * part_o, co
         den += w * part_l[h * ATT_SPLIT + s];
     }
     const float o = (den > 0.0f ? num / den : 0.0f) * sigm_f(qg[(int64_t) h * 2 * hd + hd + d]);
+    if (o_out) o_out[h * hd + d] = o;
     q81_store(oq + (h * hd + d) / QK8_1, o);
 }
 
@@ -1120,6 +1121,7 @@ struct Engine {
                 ap.qsa_heads = m.qsa_heads; ap.qsa_dim = m.qsa_dim; ap.ratio = L.qsa_ratio; ap.step = d_step;
                 k_attprep<<<nh + nkv + (L.qsa_ratio ? 1 : 0), hd, 0, stream>>>(ap);
                 if (!check("attention prep")) return false;
+                tr("attn_v", li, vv, (int64_t) nkv * hd); tr("attn_qr", li, qbuf, (int64_t) nh * hd);
                 AttP at{};
                 at.q = qbuf; at.k_cache = ap.k_cache; at.v_cache = ap.v_cache; at.k_row = ap.k_row; at.v_row = ap.v_row;
                 at.part_o = part_o; at.part_m = part_m; at.part_l = part_l; at.n_head = nh; at.n_head_kv = nkv; at.hd = hd;
@@ -1134,8 +1136,9 @@ struct Engine {
                 }
                 if (hd == 256) k_attn<256><<<dim3(nkv, ATT_SPLIT), 256, 0, stream>>>(at);
                 else           k_attn<128><<<dim3(nkv, ATT_SPLIT), 256, 0, stream>>>(at);
-                k_attcomb<<<nh, hd, 0, stream>>>(part_o, part_m, part_l, qg, oq, hd);
+                k_attcomb<<<nh, hd, 0, stream>>>(part_o, part_m, part_l, qg, oq, hd, trace ? tbuf : nullptr);
                 if (!check("attention")) return false;
+                tr("attn_o", li, tbuf, (int64_t) nh * hd);
                 if (trace) { if (!products({{L.wo, seg(L.wo, EPI_STORE, tbuf)}}, oq, nullptr, hd * nh, "trace")) return false; tr("attn_out", li, tbuf, E); }
                 if (!products({{L.wo, seg(L.wo, EPI_INJECT, nullptr)}}, oq, nullptr, hd * nh, "attention out")) return false;
             }
