@@ -903,7 +903,7 @@ struct Engine {
     float *proj = nullptr, *dno = nullptr, *ba = nullptr, *dq = nullptr, *dk = nullptr, *dv = nullptr, *beta = nullptr, *dec = nullptr;
     float *qg = nullptr, *kk = nullptr, *vv = nullptr, *qbuf = nullptr, *iq = nullptr, *ik = nullptr, *iqbuf = nullptr, *score = nullptr;
     float *part_o = nullptr, *part_m = nullptr, *part_l = nullptr;
-    float *rlog = nullptr, *sgraw = nullptr, *wsel = nullptr, *yexp = nullptr, *logits = nullptr, *pkey = nullptr, *pval = nullptr;
+    float *rlog = nullptr, *shg = nullptr, *shu = nullptr, *sgraw = nullptr, *wsel = nullptr, *yexp = nullptr, *logits = nullptr, *pkey = nullptr, *pval = nullptr;
     float *embd = nullptr, *ple = nullptr, *idxk = nullptr;
     block_q8_1 *xq = nullptr, *hq = nullptr, *oq = nullptr, *actq = nullptr, *shq = nullptr;
     int *sel = nullptr, *qsel = nullptr, *qinfo = nullptr, *mixcnt = nullptr;
@@ -1160,20 +1160,19 @@ struct Engine {
                 }
                 ep.hq = hq; ep.sel = sel; ep.actq = actq; ep.F = F; ep.K = E;
                 if (!gu_launch(et, dim3(F / 32, NU), ep, "experts gate/up")) return false;
-                // the shared expert's gate and up the same way (one "expert", its own type)
-                ExpP sp{};
-                const int64_t bsg = (int64_t) ggml_type_size((ggml_type) L.gate_s.type), bsu = (int64_t) ggml_type_size((ggml_type) L.up_s.type);
-                sp.g = L.gate_s.data; sp.g_srb = (int64_t) L.gate_s.nb1 / bsg; sp.g_sexp = 0;
-                sp.u = L.up_s.data; sp.u_srb = (int64_t) L.up_s.nb1 / bsu; sp.u_sexp = 0;
-                sp.hq = hq; sp.sel = nullptr; sp.actq = shq; sp.F = m.n_ff_shexp; sp.K = E;
-                if (!gu_launch(L.gate_s.type, dim3(m.n_ff_shexp / 32, 1), sp, "shared expert gate/up")) return false;
+                // the shared expert's gate and up: plain products a row a block (its down makes silu(gate) up q8_1 itself)
+                if (!products({{L.gate_s, seg(L.gate_s, EPI_STORE, shg)}, {L.up_s, seg(L.up_s, EPI_STORE, shu)}}, hq, h, E, "shared expert gate/up")) return false;
                 DownP dp{};
                 const int64_t bd = (int64_t) ggml_type_size((ggml_type) L.down.type);
                 dp.d = L.down.data; dp.srb = (int64_t) L.down.nb1 / bd; dp.sexp = (int64_t) L.down.nb2 / bd;
                 dp.sel = sel; dp.wsel = wsel; dp.sc_down = L.sc_down; dp.actq = actq; dp.y = yexp; dp.F = F; dp.nu = NU; dp.E = E;
                 if (!down_launch(L.down.type, dim3(E / 8), NU * WS, dp, "experts down")) return false;
-                if (!products({{L.down_s, seg(L.down_s, EPI_INJECT_SH, nullptr)}}, shq, nullptr, m.n_ff_shexp, "shared expert down",
-                              yexp, L.gate_inp_s.data ? sgraw : nullptr)) return false;
+                {
+                    Segs p = segs_base();
+                    p.s[0] = seg(L.down_s, EPI_INJECT_SH, nullptr); p.n = 1;
+                    p.y = nullptr; p.yf = shg; p.yg = shu; p.k = m.n_ff_shexp; p.add = yexp; p.gate = L.gate_inp_s.data ? sgraw : nullptr;
+                    if (!qgemv(p, L.down_s.type, "shared expert down")) return false;
+                }
             }
             tr("res", li, X, (int64_t) HC * E);
         }
@@ -1272,7 +1271,7 @@ struct Engine {
                   dalloc(qsel, (size_t) std::max(1, m.qsa_budget) * 4) && dalloc(qinfo, 16) &&
                   dalloc(part_o, (size_t) m.n_head * ATT_SPLIT * hd * 4) && dalloc(part_m, (size_t) m.n_head * ATT_SPLIT * 4) &&
                   dalloc(part_l, (size_t) m.n_head * ATT_SPLIT * 4) &&
-                  dalloc(rlog, (size_t) m.n_expert * 4) && dalloc(sgraw, 16) && dalloc(sel, 64) && dalloc(wsel, 64) && dalloc(yexp, (size_t) E * 4) &&
+                  dalloc(rlog, (size_t) m.n_expert * 4) && dalloc(shg, (size_t) m.n_ff_shexp * 4) && dalloc(shu, (size_t) m.n_ff_shexp * 4) && dalloc(sgraw, 16) && dalloc(sel, 64) && dalloc(wsel, 64) && dalloc(yexp, (size_t) E * 4) &&
                   dalloc(actq, (size_t) m.n_expert_used * m.n_ff_exp / QK8_1 * sizeof(block_q8_1)) &&
                   dalloc(shq, (size_t) m.n_ff_shexp / QK8_1 * sizeof(block_q8_1)) &&
                   dalloc(logits, (size_t) m.n_vocab * 4) && dalloc(embd, (size_t) E * 4) &&
