@@ -6519,8 +6519,18 @@ static void ggml_backend_cuda_trim_pools(ggml_backend_t backend) {
     }
 }
 
+// (tierlm) the token engine, see tlm-engine.cu and include/ggml-tlm.h
+extern "C" void * ggml_tlm_create(int device, const struct ggml_tlm_model * m, char * err, size_t err_len);
+extern "C" int ggml_tlm_step(void * e, const float * embd, const float * ple, int pos, float * logits, float * idx_keys);
+extern "C" const char * ggml_tlm_error(void * e);
+extern "C" void ggml_tlm_free(void * e);
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_tlm_create") == 0) { return (void *) ggml_tlm_create; }
+    if (strcmp(name, "ggml_tlm_step") == 0)   { return (void *) ggml_tlm_step; }
+    if (strcmp(name, "ggml_tlm_error") == 0)  { return (void *) ggml_tlm_error; }
+    if (strcmp(name, "ggml_tlm_free") == 0)   { return (void *) ggml_tlm_free; }
     if (strcmp(name, "ggml_backend_cuda_vmm_granularity") == 0) { return (void *) ggml_backend_cuda_vmm_granularity; }
     if (strcmp(name, "ggml_backend_cuda_vmm_buffer_alloc") == 0) { return (void *) ggml_backend_cuda_vmm_buffer_alloc; }
     if (strcmp(name, "ggml_backend_cuda_vmm_commit") == 0) { return (void *) ggml_backend_cuda_vmm_commit; }
