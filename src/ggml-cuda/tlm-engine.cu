@@ -358,14 +358,10 @@ static __global__ void k_dnconv(const float * proj, const float * ba, const floa
 
 // The memory's step for one value head (state S x S, kept transposed: M[j S + i] = S[i][j], as ggml keeps it):
 //   M *= exp(g);  delta[j] = (v[j] - M[j] . k) beta;  M[j] += delta[j] k;  o[j] = M[j] . q / sqrt(S)
-// then the gated norm: rms_norm(o) * w * gate(z), gate sigmoid (Flash-Next, Qwen4) or silu; written as q8_1.
-// 8 warps a head, 16 rows each; S = 128 (4 numbers a lane).
-static __global__ void __launch_bounds__(256) k_dnrec(float * state, const float * dq, const float * dk, const float * dv,
-                                                      const float * beta, const float * dec, const float * z, const float * norm_w,
-                                                      block_q8_1 * oq, int Hk, float eps, int sig_gate) {
-    constexpr int S = 128;
-    __shared__ float o[S];
-    __shared__ float scratch[32];
+// A block a head and a quarter of its rows (4 warps, 8 rows each, their loads together); S = 128 (4 numbers a lane).
+static __global__ void __launch_bounds__(128) k_dnrec(float * state, const float * dq, const float * dk, const float * dv,
+                                                      const float * beta, const float * dec, float * o, int Hk) {
+    constexpr int S = 128, RW = 8;
     const int iv = blockIdx.x, kh = iv % Hk;
     const int lane = threadIdx.x % WS, wk = threadIdx.x / WS;
     const float4 q4 = ((const float4 *) (dq + kh * S))[lane];
@@ -373,26 +369,33 @@ static __global__ void __launch_bounds__(256) k_dnrec(float * state, const float
     const float eg = expf(dec[iv]), bt = beta[iv];
     const float qs = rsqrtf((float) S);
     float * M = state + (int64_t) iv * S * S;
-    for (int jj = 0; jj < 16; ++jj) {
-        const int j = wk * 16 + jj;
-        float4 m = ((float4 *) (M + (int64_t) j * S))[lane];
-        m.x *= eg; m.y *= eg; m.z *= eg; m.w *= eg;
-        const float sk = wsum(m.x * k4.x + m.y * k4.y + m.z * k4.z + m.w * k4.w);
-        const float d = (dv[iv * S + j] - sk) * bt;
-        m.x += d * k4.x; m.y += d * k4.y; m.z += d * k4.z; m.w += d * k4.w;
-        const float sq = wsum(m.x * q4.x + m.y * q4.y + m.z * q4.z + m.w * q4.w);
-        ((float4 *) (M + (int64_t) j * S))[lane] = m;
-        if (lane == 0) o[j] = sq * qs;
+    const int j0 = blockIdx.y * 32 + wk * RW;
+    float4 m[RW];
+#pragma unroll
+    for (int r = 0; r < RW; ++r) m[r] = ((float4 *) (M + (int64_t) (j0 + r) * S))[lane];
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        float4 & x = m[r];
+        x.x *= eg; x.y *= eg; x.z *= eg; x.w *= eg;
+        const float sk = wsum(x.x * k4.x + x.y * k4.y + x.z * k4.z + x.w * k4.w);
+        const float d = (dv[iv * S + j0 + r] - sk) * bt;
+        x.x += d * k4.x; x.y += d * k4.y; x.z += d * k4.z; x.w += d * k4.w;
+        const float sq = wsum(x.x * q4.x + x.y * q4.y + x.z * q4.z + x.w * q4.w);
+        ((float4 *) (M + (int64_t) (j0 + r) * S))[lane] = x;
+        if (lane == 0) o[iv * S + j0 + r] = sq * qs;
     }
-    __syncthreads();
-    const float v = threadIdx.x < S ? o[threadIdx.x] : 0.0f;
+}
+
+// The gated norm of a head's outputs: rms_norm(o) * w * gate(z), gate sigmoid (Flash-Next, Qwen4) or silu; q8_1 out.
+static __global__ void __launch_bounds__(128) k_dngate(const float * o, const float * z, const float * norm_w, block_q8_1 * oq, float eps, int sig_gate) {
+    constexpr int S = 128;
+    __shared__ float scratch[32];
+    const int iv = blockIdx.x, j = threadIdx.x;
+    const float v = o[iv * S + j];
     const float ss = bsum(v * v, scratch);
-    if (threadIdx.x < S) {
-        const int j = threadIdx.x;
-        const float zz = z[iv * S + j];
-        const float val = v * rsqrtf(ss / S + eps) * norm_w[j] * (sig_gate ? sigm_f(zz) : silu_f(zz));
-        q81_store(oq + (iv * S + j) / QK8_1, val);
-    }
+    const float zz = z[iv * S + j];
+    const float val = v * rsqrtf(ss / S + eps) * norm_w[j] * (sig_gate ? sigm_f(zz) : silu_f(zz));
+    q81_store(oq + (iv * S + j) / QK8_1, val);
 }
 
 // ---- attention ----
@@ -793,13 +796,21 @@ static __global__ void k_expdown(const DownP p) {
     __shared__ float part[16][8];
     const int lane = threadIdx.x % WS, j = threadIdx.x / WS;
     const int r0 = blockIdx.x * 8;
-    const int bpr = p.F / qt<T>::qk;
+    constexpr int qk = qt<T>::qk, qi = qt<T>::qi, vdr = qt<T>::vdr, lpb = qi / vdr, bpi = WS / lpb;
+    const int bpr = p.F / qk, kqs = vdr * (lane % lpb);
     const int e = p.sel[j];
     const int64_t er = (int64_t) e * p.sexp / p.srb;
     const block_q8_1 * a = p.actq + (int64_t) j * (p.F / QK8_1);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int kbx = lane / lpb; kbx < bpr; kbx += bpi) {     // the 8 rows' loads together
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] += qt<T>::dot(p.d, a + kbx * (qk / QK8_1), (int) ((er + r0 + i) * p.srb + kbx), kqs);
+    }
+    const float wj = p.wsel[j] * (p.sc_down ? p.sc_down[e] : 1.0f);
+#pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const float v = wsum(warp_row_dot<T>(p.d, p.srb, er + r0 + i, bpr, a, lane));
-        if (lane == 0) part[j][i] = v * p.wsel[j] * (p.sc_down ? p.sc_down[e] : 1.0f);
+        const float v = wsum(acc[i]);
+        if (lane == 0) part[j][i] = v * wj;
     }
     __syncthreads();
     if (threadIdx.x < 8) {
@@ -882,7 +893,7 @@ struct Engine {
 
     // working memory on the card
     float *X = nullptr, *xn = nullptr, *sd = nullptr, *inj = nullptr, *h = nullptr;
-    float *proj = nullptr, *ba = nullptr, *dq = nullptr, *dk = nullptr, *dv = nullptr, *beta = nullptr, *dec = nullptr;
+    float *proj = nullptr, *dno = nullptr, *ba = nullptr, *dq = nullptr, *dk = nullptr, *dv = nullptr, *beta = nullptr, *dec = nullptr;
     float *qg = nullptr, *kk = nullptr, *vv = nullptr, *qbuf = nullptr, *iq = nullptr, *ik = nullptr, *iqbuf = nullptr, *score = nullptr;
     float *part_o = nullptr, *part_m = nullptr, *part_l = nullptr;
     float *rlog = nullptr, *sgraw = nullptr, *wsel = nullptr, *yexp = nullptr, *logits = nullptr, *pkey = nullptr, *pval = nullptr;
@@ -1080,7 +1091,8 @@ struct Engine {
                 if (!products(l, hq, h, E, "DeltaNet in")) return false;
                 k_dnconv<<<CD / S, S, 0, stream>>>(proj, ba, L.conv_w, L.conv_state, L.dt, L.a, dq, dk, dv, beta, dec, S, Hk, Hv, m.ssm_conv, m.rms_eps);
                 if (!check("DeltaNet convolution")) return false;
-                k_dnrec<<<Hv, 256, 0, stream>>>(L.ssm_state, dq, dk, dv, beta, dec, proj + CD, L.ssm_norm, oq, Hk, m.rms_eps, m.dn_sigmoid_gate);
+                k_dnrec<<<dim3(Hv, 4), 128, 0, stream>>>(L.ssm_state, dq, dk, dv, beta, dec, dno, Hk);
+                k_dngate<<<Hv, 128, 0, stream>>>(dno, proj + CD, L.ssm_norm, oq, m.rms_eps, m.dn_sigmoid_gate);
                 if (!check("DeltaNet memory")) return false;
                 if (!products({{L.ssm_out, seg(L.ssm_out, EPI_INJECT, nullptr)}}, oq, nullptr, S * Hv, "DeltaNet out")) return false;
             } else {
@@ -1245,7 +1257,7 @@ struct Engine {
         const int on_n = std::max(S * Hv, nq);
         bool ok = dalloc(X, (size_t) HC * E * 4) && dalloc(xn, (size_t) HC * E * 4) && dalloc(xq, (size_t) HC * E / QK8_1 * sizeof(block_q8_1)) &&
                   dalloc(sd, (size_t) m.hc_rank * 4) && dalloc(inj, 64) && dalloc(h, (size_t) E * 4) && dalloc(hq, (size_t) E / QK8_1 * sizeof(block_q8_1)) &&
-                  dalloc(proj, (size_t) projn * 4) && dalloc(ba, (size_t) 2 * Hv * 4) && dalloc(dq, (size_t) S * Hk * 4) && dalloc(dk, (size_t) S * Hk * 4) &&
+                  dalloc(proj, (size_t) projn * 4) && dalloc(dno, (size_t) S * Hv * 4) && dalloc(ba, (size_t) 2 * Hv * 4) && dalloc(dq, (size_t) S * Hk * 4) && dalloc(dk, (size_t) S * Hk * 4) &&
                   dalloc(dv, (size_t) S * Hv * 4) && dalloc(beta, (size_t) Hv * 4) && dalloc(dec, (size_t) Hv * 4) &&
                   dalloc(oq, (size_t) on_n / QK8_1 * sizeof(block_q8_1)) &&
                   dalloc(qg, (size_t) 2 * nq * 4) && dalloc(kk, (size_t) m.n_head_kv * hd * 4) && dalloc(vv, (size_t) m.n_head_kv * hd * 4) &&
