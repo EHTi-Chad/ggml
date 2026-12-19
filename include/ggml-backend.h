@@ -368,6 +368,9 @@ extern "C" {
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
     // The correct way to use this API is to discard the deallocated tensors and create new ones.
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
+    // (tierlm) Frees the compute buffers (backends synchronized first); the next graph allocates what it needs. For
+    // memory a long prompt's steps needed that a reply's steps don't: tierlm lends it to VRAM experts in between.
+    GGML_API void                 ggml_backend_sched_release_buffers(ggml_backend_sched_t sched);
 
     // tierlm: split timing collected while TIERLM_PROFILE is set; arrays have 16 entries (GGML_SCHED_MAX_BACKENDS),
     // indexed like the backends given to ggml_backend_sched_new. Any pointer may be NULL.

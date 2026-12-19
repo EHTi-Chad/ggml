@@ -1202,6 +1202,8 @@ struct ggml_cuda_pool {
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+    // (tierlm) give back the memory the pool holds beyond what is in use (nothing is in use between graphs)
+    virtual void trim() {}
 };
 
 template<typename T>

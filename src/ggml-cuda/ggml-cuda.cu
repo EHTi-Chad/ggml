@@ -477,6 +477,8 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         GGML_ASSERT(pool_size == 0);
     }
 
+    void trim() override { clear_pool(); }      // (tierlm: the cached buffers are all free between graphs)
+
     void clear_pool() {
         ggml_cuda_set_device(device);
         for (int i = 0; i < MAX_BUFFERS; ++i) {
@@ -582,9 +584,8 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     size_t pool_used = 0;
     size_t pool_size = 0;
     size_t granularity;
-#if defined(GGML_USE_HIP)
+    // (tierlm: on CUDA too, so trim() can unmap the newest pieces)
     std::vector<std::pair<CUdeviceptr, size_t>> mappings;
-#endif
 
     explicit ggml_cuda_pool_vmm(int device) :
         device(device),
@@ -600,7 +601,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                 CU_CHECK(cuMemUnmap(mapping.first, mapping.second));
             }
 #else
-            CU_CHECK(cuMemUnmap(pool_addr, pool_size));
+            for (std::pair<CUdeviceptr, size_t> & mapping : mappings) {   // (tierlm: by piece, as trim() leaves them)
+                CU_CHECK(cuMemUnmap(mapping.first, mapping.second));
+            }
 #endif
             CU_CHECK(cuMemAddressFree(pool_addr, CUDA_POOL_VMM_MAX_SIZE));
         }
@@ -636,9 +639,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             // map at the end of the pool
             CUdeviceptr start_ptr = (CUdeviceptr)((char *)(pool_addr) + pool_size);
             CU_CHECK(cuMemMap(start_ptr, reserve_size, 0, handle, 0));
-#if defined(GGML_USE_HIP)
             mappings.push_back({start_ptr, reserve_size});
-#endif
 
             // the memory allocation handle is no longer needed after mapping
             CU_CHECK(cuMemRelease(handle));
@@ -719,6 +720,19 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         // all deallocations must be in reverse order of the allocations
         GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used));
     }
+
+    // (tierlm) Unmaps the newest pieces of physical memory that lie wholly past what is in use. A long prompt's steps
+    // grow the pool (cuBLAS's converted weights, the expert products' sorted rows) and it never shrank: on an RTX 5090
+    // with Qwen4-35B-A3B and 4,096-token steps, about 1.5 GB held through every reply after the prompt.
+    void trim() override {
+        while (!mappings.empty()) {
+            const std::pair<CUdeviceptr, size_t> m = mappings.back();
+            if ((size_t)((char *) m.first - (char *) pool_addr) < pool_used) break;
+            CU_CHECK(cuMemUnmap(m.first, m.second));
+            mappings.pop_back();
+            pool_size -= m.second;
+        }
+    }
 };
 #endif // defined(GGML_USE_VMM)
 
@@ -767,10 +781,39 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 // cuda buffer
 
+// (tierlm) A VRAM region whose address range is reserved at once and whose memory is mapped and given back piece by
+// piece (CUDA's virtual memory management): tierlm's elastic VRAM experts. A buffer over it is an ordinary CUDA buffer
+// (same interface and type), so everything else treats its tensors as any VRAM tensor; only the parts mapped may be
+// read or written.
+struct ggml_cuda_vmm_region {
+    int device = 0;
+    size_t va_size = 0, granularity = 0;
+#if defined(GGML_USE_VMM)
+    CUdeviceptr base = 0;
+    std::map<size_t, size_t> pieces;            // offset -> size, each one cuMemCreate'd mapping
+#endif
+};
+
+#if defined(GGML_USE_VMM)
+static CUdeviceptr ggml_cuda_vmm_at(CUdeviceptr base, size_t off) { return (CUdeviceptr)((char *) base + off); }
+
+static void ggml_cuda_vmm_region_release(ggml_cuda_vmm_region * r) {
+    for (const auto & p : r->pieces) {
+        CU_CHECK(cuMemUnmap(ggml_cuda_vmm_at(r->base, p.first), p.second));
+    }
+    r->pieces.clear();
+    if (r->base) {
+        CU_CHECK(cuMemAddressFree(r->base, r->va_size));
+    }
+    delete r;
+}
+#endif
+
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+    ggml_cuda_vmm_region * vmm = nullptr;      // (tierlm: see ggml_cuda_vmm_region)
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -778,6 +821,13 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+#if defined(GGML_USE_VMM)
+        if (vmm) {
+            ggml_cuda_set_device(device);
+            ggml_cuda_vmm_region_release(vmm);
+            return;
+        }
+#endif
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
@@ -6330,8 +6380,147 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// ---- (tierlm) elastic VRAM: see ggml_cuda_vmm_region. All by get_proc_address, C linkage types: ----
+// size_t ggml_backend_cuda_vmm_granularity(int device): 0 when the device has no virtual memory management
+static size_t ggml_backend_cuda_vmm_granularity(int device) {
+#if defined(GGML_USE_VMM)
+    if (device < 0 || device >= ggml_cuda_info().device_count || !ggml_cuda_info().devices[device].vmm) {
+        return 0;
+    }
+    return ggml_cuda_info().devices[device].vmm_granularity;
+#else
+    GGML_UNUSED(device);
+    return 0;
+#endif
+}
+
+// ggml_backend_buffer_t ggml_backend_cuda_vmm_buffer_alloc(int device, size_t va_size): the address range reserved,
+// nothing mapped; nullptr without virtual memory management
+static ggml_backend_buffer_t ggml_backend_cuda_vmm_buffer_alloc(int device, size_t va_size) {
+#if defined(GGML_USE_VMM)
+    const size_t g = ggml_backend_cuda_vmm_granularity(device);
+    if (g == 0 || va_size == 0) {
+        return nullptr;
+    }
+    ggml_cuda_set_device(device);
+    ggml_cuda_vmm_region * r = new ggml_cuda_vmm_region();
+    r->device = device;
+    r->granularity = g;
+    r->va_size = g * ((va_size + g - 1) / g);
+    if (cuMemAddressReserve(&r->base, r->va_size, 0, 0, 0) != CUDA_SUCCESS) {
+        delete r;
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, (void *) r->base);
+    ctx->vmm = r;
+    return ggml_backend_buffer_init(ggml_backend_cuda_buffer_type(device), ggml_backend_cuda_buffer_interface, ctx, r->va_size);
+#else
+    GGML_UNUSED(device); GGML_UNUSED(va_size);
+    return nullptr;
+#endif
+}
+
+#if defined(GGML_USE_VMM)
+static ggml_cuda_vmm_region * ggml_cuda_vmm_of(ggml_backend_buffer_t buf) {
+    if (!buf || !ggml_backend_buffer_is_cuda(buf)) {
+        return nullptr;
+    }
+    return ((ggml_backend_cuda_buffer_context *) buf->context)->vmm;
+}
+#endif
+
+// bool ggml_backend_cuda_vmm_commit(ggml_backend_buffer_t buf, size_t offset, size_t size): maps memory over
+// [offset, offset + size), both multiples of the granularity, where nothing is mapped yet, as one piece. False (and
+// nothing mapped) when the card hasn't the memory.
+static bool ggml_backend_cuda_vmm_commit(ggml_backend_buffer_t buf, size_t offset, size_t size) {
+#if defined(GGML_USE_VMM)
+    ggml_cuda_vmm_region * r = ggml_cuda_vmm_of(buf);
+    if (!r || size == 0 || offset % r->granularity || size % r->granularity || offset + size > r->va_size) {
+        return false;
+    }
+    auto it = r->pieces.lower_bound(offset);
+    if (it != r->pieces.end() && it->first < offset + size) {
+        return false;                                       // (overlaps a piece after it)
+    }
+    if (it != r->pieces.begin() && std::prev(it)->first + std::prev(it)->second > offset) {
+        return false;                                       // (overlaps the piece before it)
+    }
+    ggml_cuda_set_device(r->device);
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = ggml_cuda_get_physical_device(r->device);
+    CUmemGenericAllocationHandle handle;
+    if (cuMemCreate(&handle, size, &prop, 0) != CUDA_SUCCESS) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (cuMemMap(ggml_cuda_vmm_at(r->base, offset), size, 0, handle, 0) != CUDA_SUCCESS) {
+        CU_CHECK(cuMemRelease(handle));
+        return false;
+    }
+    CU_CHECK(cuMemRelease(handle));
+    CUmemAccessDesc access = {};
+    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access.location.id = prop.location.id;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (cuMemSetAccess(ggml_cuda_vmm_at(r->base, offset), size, &access, 1) != CUDA_SUCCESS) {
+        CU_CHECK(cuMemUnmap(ggml_cuda_vmm_at(r->base, offset), size));
+        return false;
+    }
+    r->pieces[offset] = size;
+    return true;
+#else
+    GGML_UNUSED(buf); GGML_UNUSED(offset); GGML_UNUSED(size);
+    return false;
+#endif
+}
+
+// size_t ggml_backend_cuda_vmm_decommit(ggml_backend_buffer_t buf, size_t offset, size_t size): unmaps every piece
+// that lies wholly in [offset, offset + size), giving its memory back to the card; returns the bytes given back.
+// The caller makes sure no queued work still reads them (synchronize first).
+static size_t ggml_backend_cuda_vmm_decommit(ggml_backend_buffer_t buf, size_t offset, size_t size) {
+#if defined(GGML_USE_VMM)
+    ggml_cuda_vmm_region * r = ggml_cuda_vmm_of(buf);
+    if (!r) {
+        return 0;
+    }
+    ggml_cuda_set_device(r->device);
+    size_t freed = 0;
+    for (auto it = r->pieces.lower_bound(offset); it != r->pieces.end() && it->first + it->second <= offset + size; ) {
+        CU_CHECK(cuMemUnmap(ggml_cuda_vmm_at(r->base, it->first), it->second));
+        freed += it->second;
+        it = r->pieces.erase(it);
+    }
+    return freed;
+#else
+    GGML_UNUSED(buf); GGML_UNUSED(offset); GGML_UNUSED(size);
+    return 0;
+#endif
+}
+
+// void ggml_backend_cuda_trim_pools(ggml_backend_t backend): the backend's scratch pools give back what they hold
+// beyond what is in use (call between graphs, the backend synchronized)
+static void ggml_backend_cuda_trim_pools(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+        if (ctx->pools[ctx->device][s]) {
+            ctx->pools[ctx->device][s]->trim();
+        }
+    }
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_vmm_granularity") == 0) { return (void *) ggml_backend_cuda_vmm_granularity; }
+    if (strcmp(name, "ggml_backend_cuda_vmm_buffer_alloc") == 0) { return (void *) ggml_backend_cuda_vmm_buffer_alloc; }
+    if (strcmp(name, "ggml_backend_cuda_vmm_commit") == 0) { return (void *) ggml_backend_cuda_vmm_commit; }
+    if (strcmp(name, "ggml_backend_cuda_vmm_decommit") == 0) { return (void *) ggml_backend_cuda_vmm_decommit; }
+    if (strcmp(name, "ggml_backend_cuda_trim_pools") == 0) { return (void *) ggml_backend_cuda_trim_pools; }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }
