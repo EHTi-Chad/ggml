@@ -289,6 +289,7 @@ constexpr int FG_NW = 4;                                   // warps a row (one r
 struct TopkP {
     const float * logits; int ne, nu, renorm; float wscale;
     int * sel; float * wsel;
+    int parts;                  // (0/1: one) the logits in parts (a split router product) summed in order
 };
 template <int TOPK_PER>
 static __device__ void topk_warp(const TopkP & t) {
@@ -297,7 +298,12 @@ static __device__ void topk_warp(const TopkP & t) {
     float v[TOPK_PER];
     float mx = -INFINITY;
 #pragma unroll
-    for (int i = 0; i < TOPK_PER; ++i) { const int e = i * WS + lane; v[i] = e < ne ? t.logits[e] : -INFINITY; mx = fmaxf(mx, v[i]); }
+    for (int i = 0; i < TOPK_PER; ++i) {
+        const int e = i * WS + lane;
+        float z = -INFINITY;
+        if (e < ne) { z = t.logits[e]; for (int q = 1; q < t.parts; ++q) z += t.logits[q * ne + e]; }
+        v[i] = z; mx = fmaxf(mx, v[i]);
+    }
     mx = wmax(mx);
     float s = 0.0f;
 #pragma unroll
@@ -340,23 +346,26 @@ static __global__ void __launch_bounds__(FG_NW * WS) k_fgemv(const Segs p) {
     int si = 0;
     while (si + 1 < p.n && (int) blockIdx.x >= p.start[si + 1]) ++si;
     const Seg & s = p.s[si];
-    const int row = blockIdx.x - p.start[si];
+    const int ks = p.ks > 1 ? p.ks : 1;
+    const int row = (blockIdx.x - p.start[si]) / ks, part = (blockIdx.x - p.start[si]) % ks;
     const int tid = threadIdx.x;
-    const W * w = (const W *) s.w + (int64_t) row * s.srb;
-    l2_hint(w, (int64_t) p.k * sizeof(W));
+    const int kl = p.k / ks;                                // (this block's part of the row)
+    const W * w = (const W *) s.w + (int64_t) row * s.srb + (int64_t) part * kl;
+    const float * yf = p.yf + (int64_t) part * kl;
+    l2_hint(w, (int64_t) kl * sizeof(W));
     TLM_PDL_WAIT();
     TLM_PDL_LAUNCH();
     float acc = 0.0f;
     constexpr int V = 16 / sizeof(W);                       // numbers in 16 bytes
-    if (p.k % V == 0 && ((uintptr_t) w % 16) == 0) {
-        for (int i = tid * V; i < p.k; i += V * FG_NW * WS) {
+    if (kl % V == 0 && ((uintptr_t) w % 16) == 0) {
+        for (int i = tid * V; i < kl; i += V * FG_NW * WS) {
             const uint4 raw = *(const uint4 *) (w + i);
             const W * wv = (const W *) &raw;
 #pragma unroll
-            for (int j = 0; j < V; ++j) acc += wf<W>(wv, j) * p.yf[i + j];
+            for (int j = 0; j < V; ++j) acc += wf<W>(wv, j) * yf[i + j];
         }
     } else {
-        for (int i = tid; i < p.k; i += FG_NW * WS) acc += wf<W>(w, i) * p.yf[i];
+        for (int i = tid; i < kl; i += FG_NW * WS) acc += wf<W>(w, i) * yf[i];
     }
     acc = wsum(acc);
     if (tid % WS == 0) sm[tid / WS] = acc;
@@ -364,7 +373,7 @@ static __global__ void __launch_bounds__(FG_NW * WS) k_fgemv(const Segs p) {
     if (tid == 0) {
         float t = 0.0f;
         for (int i = 0; i < FG_NW; ++i) t += sm[i];
-        epi_row(p, s, row, t);
+        epi_row(p, s, row, t, part);
     }
 }
 
@@ -963,6 +972,8 @@ struct ExpP {
     const int * sel;            // null: one "expert" at offset 0
     block_q8_1 * actq;          // [picks][F / 32]
     int F, K;
+    TopkP tk;                   // (tk.logits set) each block picks the experts itself from the router's logits; block
+                                // (0, 0) writes the picks (tk.sel, tk.wsel) for the down kernel: no top-k kernel
 };
 
 template <ggml_type T>
@@ -970,8 +981,24 @@ static __global__ void __launch_bounds__(1024) k_expgu(const ExpP p) {
     TLM_PDL_WAIT();
     TLM_PDL_LAUNCH();
     __shared__ float a[32];
+    __shared__ int ssel[16];
+    __shared__ float swsel[16];
     const int j = blockIdx.y, f0 = blockIdx.x * 32;
-    const int e = p.sel ? p.sel[j] : 0;
+    int e;
+    if (p.tk.logits) {
+        if (threadIdx.x < WS) {
+            TopkP t = p.tk;
+            const bool first = blockIdx.x == 0 && blockIdx.y == 0;
+            t.sel = ssel; t.wsel = swsel;
+            if (t.ne <= 8 * WS) topk_warp<8>(t); else topk_warp<32>(t);
+            __syncwarp();
+            if (first && threadIdx.x < t.nu) { p.tk.sel[threadIdx.x] = ssel[threadIdx.x]; p.tk.wsel[threadIdx.x] = swsel[threadIdx.x]; }
+        }
+        __syncthreads();
+        e = ssel[j];
+    } else {
+        e = p.sel ? p.sel[j] : 0;
+    }
     const int lane = threadIdx.x % WS, wk = threadIdx.x / WS;       // 32 warps: warp wk takes row f0 + wk
     const int bpr = p.K / qt<T>::qk;
     const int f = f0 + wk;
@@ -1004,7 +1031,7 @@ struct DownP {
     float * y;                                  // (if set) the experts' sum, before the shared expert: for traces
     float * X; const float * inj;               // the sum (with the shared expert) goes into every copy k with inj[k]
     const float * ysh; const float * sg;        // the shared expert's down product, its gate (sigmoid; or none)
-    int F, nu, E, HC;
+    int F, nu, E, HC, sgp;
 };
 template <ggml_type T>
 static __global__ void k_expdown(const DownP p) {
@@ -1021,7 +1048,7 @@ static __global__ void k_expdown(const DownP p) {
         const int r = r0 + threadIdx.x;
 #pragma unroll
         for (int k = 0; k < 8; ++k) px[k] = k < p.HC ? p.X[(int64_t) k * p.E + r] : 0.0f;
-        if (p.ysh) { pysh = p.ysh[r]; psg = p.sg ? *p.sg : 0.0f; }
+        if (p.ysh) { pysh = p.ysh[r]; if (p.sg) for (int q = 0; q < (p.sgp > 1 ? p.sgp : 1); ++q) psg += p.sg[q]; }
     }
     const int e = p.sel[j];
     const int64_t er = (int64_t) e * p.sexp / p.srb;
@@ -1252,8 +1279,10 @@ struct Engine {
         return check(what);
     }
     bool fgemv(Segs p, int type, const char * what) {
+        p.ks = ks_next > 1 && p.k % (ks_next * 16) == 0 ? ks_next : 1;
+        const int ks = p.ks;
         int blocks = 0;
-        for (int i = 0; i < p.n; ++i) { p.start[i] = blocks; blocks += p.s[i].rows; }
+        for (int i = 0; i < p.n; ++i) { p.start[i] = blocks; blocks += p.s[i].rows * ks; }
         p.start[p.n] = blocks;
         if (blocks == 0) return true;
         switch (type) {
@@ -1464,10 +1493,20 @@ struct Engine {
                 }
                 std::vector<std::pair<ggml_tlm_mat, Seg>> l = {{L.router, seg(L.router, EPI_STORE, rlog)}};
                 if (L.gate_inp_s.data) l.push_back({L.gate_inp_s, seg(L.gate_inp_s, EPI_STORE, sgraw)});
-                TopkP tp{rlog, m.n_expert, m.n_expert_used, m.expert_renorm, m.expert_scale != 0.0f ? m.expert_scale : 1.0f, sel, wsel};
-                if (!products(l, hq, h, E, "router")) return false;
-                if (m.n_expert <= 8 * WS) launch(k_topk<8>, 1, 32, 0, tp);
-                else                      launch(k_topk<32>, 1, 32, 0, tp);
+                // a float router (with the shared gate, or none) in 4 parts a row (TIERLM_ENGINE_FUSE=0: whole rows)
+                const int rks = fuse_on() && ftype_ok(L.router.type) && (!L.gate_inp_s.data || L.gate_inp_s.type == L.router.type) &&
+                                E % 64 == 0 ? 4 : 1;
+                if (rks > 1) { l[0].second.epi = EPI_PART; if (l.size() > 1) l[1].second.epi = EPI_PART; }
+                TopkP tp{rlog, m.n_expert, m.n_expert_used, m.expert_renorm, m.expert_scale != 0.0f ? m.expert_scale : 1.0f, sel, wsel, rks};
+                ks_next = rks;
+                const bool okr = products(l, hq, h, E, "router");
+                ks_next = 1;
+                if (!okr) return false;
+                const bool tkf = fuse_on();             // (the experts' gate/up kernel picks them itself)
+                if (!tkf) {
+                    if (m.n_expert <= 8 * WS) launch(k_topk<8>, 1, 32, 0, tp);
+                    else                      launch(k_topk<32>, 1, 32, 0, tp);
+                }
                 if (!check("router")) return false;
                 const int F = m.n_ff_exp, NU = m.n_expert_used;
                 ExpP ep{};
@@ -1483,13 +1522,14 @@ struct Engine {
                     et = L.gate.type;
                 }
                 ep.hq = hq; ep.sel = sel; ep.actq = actq; ep.F = F; ep.K = E;
+                if (tkf) ep.tk = tp;
                 if (!gu_launch(et, dim3(F / GU_RB, NU), ep, "experts gate/up")) return false;
                 DownP dp{};
                 const int64_t bd = (int64_t) ggml_type_size((ggml_type) L.down.type);
                 dp.d = L.down.data; dp.srb = (int64_t) L.down.nb1 / bd; dp.sexp = (int64_t) L.down.nb2 / bd;
                 dp.sel = sel; dp.wsel = wsel; dp.sc_down = L.sc_down; dp.actq = actq; dp.F = F; dp.nu = NU; dp.E = E;
                 dp.y = trace ? yexp : nullptr; dp.X = X; dp.inj = injf; dp.HC = HC;
-                dp.ysh = shx ? ysh : nullptr; dp.sg = shx && L.gate_inp_s.data ? sgraw : nullptr;
+                dp.ysh = shx ? ysh : nullptr; dp.sg = shx && L.gate_inp_s.data ? sgraw : nullptr; dp.sgp = rks;
                 if (br) cudaStreamWaitEvent(stream, ev_join, 0);
                 if (!down_launch(L.down.type, dim3(E / 4), NU * WS, dp, "experts down")) return false;
                 if (trace) {
@@ -1498,7 +1538,7 @@ struct Engine {
                     float g = 0.0f;
                     cudaMemcpy(b.data(), yexp, (size_t) E * 4, cudaMemcpyDeviceToHost);
                     if (shx) cudaMemcpy(a.data(), ysh, (size_t) E * 4, cudaMemcpyDeviceToHost);
-                    if (shx && L.gate_inp_s.data) cudaMemcpy(&g, sgraw, 4, cudaMemcpyDeviceToHost);
+                    if (shx && L.gate_inp_s.data) { float gp[4] = {}; cudaMemcpy(gp, sgraw, (size_t) rks * 4, cudaMemcpyDeviceToHost); for (int q = 0; q < rks; ++q) g += gp[q]; }
                     const float gs = shx && L.gate_inp_s.data ? 1.0f / (1.0f + expf(-g)) : 1.0f;
                     for (int i = 0; i < E; ++i) a[(size_t) i] = a[(size_t) i] * gs + b[(size_t) i];
                     cudaMemcpy(tbuf, a.data(), (size_t) E * 4, cudaMemcpyHostToDevice);
@@ -1613,7 +1653,7 @@ struct Engine {
                   dalloc(qsel, (size_t) std::max(1, m.qsa_budget) * 4) && dalloc(qinfo, 16) &&
                   dalloc(part_o, (size_t) m.n_head * ATT_SPLIT * hd * 4) && dalloc(part_m, (size_t) m.n_head * ATT_SPLIT * 4) &&
                   dalloc(part_l, (size_t) m.n_head * ATT_SPLIT * 4) &&
-                  dalloc(rlog, (size_t) m.n_expert * 4) && dalloc(shg, (size_t) m.n_ff_shexp * 4) && dalloc(shu, (size_t) m.n_ff_shexp * 4) && dalloc(sgraw, 16) && dalloc(sel, 64) && dalloc(wsel, 64) && dalloc(yexp, (size_t) E * 4) && dalloc(ysh, (size_t) E * 4) &&
+                  dalloc(rlog, (size_t) m.n_expert * 4 * 4) && dalloc(shg, (size_t) m.n_ff_shexp * 4) && dalloc(shu, (size_t) m.n_ff_shexp * 4) && dalloc(sgraw, 16) && dalloc(sel, 64) && dalloc(wsel, 64) && dalloc(yexp, (size_t) E * 4) && dalloc(ysh, (size_t) E * 4) &&
                   dalloc(actq, (size_t) m.n_expert_used * m.n_ff_exp / QK8_1 * sizeof(block_q8_1)) &&
                   dalloc(shq, (size_t) m.n_ff_shexp / QK8_1 * sizeof(block_q8_1)) &&
                   dalloc(logits, (size_t) m.n_vocab * 4) && dalloc(embd, (size_t) E * 4) &&
