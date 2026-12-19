@@ -83,6 +83,7 @@ struct ggml_tlm_layer {
     const float * sc_gu;
     const float * sc_gate;
     const float * sc_up;
+    const float * sc_down;                   // each expert's own output scale (times its routing weight; may be null)
     struct ggml_tlm_mat gate_s, up_s, down_s, gate_inp_s;
     // ---- the per-layer n-gram embedding (PLE; null ple_key: none on this layer) ----
     // ple_key [heads ple_dim -> HC E], ple_value [heads ple_dim -> E], their norms (F32: key and query [HC E], conv [HC E]),

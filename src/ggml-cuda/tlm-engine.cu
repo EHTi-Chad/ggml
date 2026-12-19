@@ -760,6 +760,7 @@ static __global__ void __launch_bounds__(256) k_expgu(const ExpP p) {
 struct DownP {
     const void * d; int64_t srb, sexp;          // in blocks
     const int * sel; const float * wsel;
+    const float * sc_down;
     const block_q8_1 * actq;
     float * y;
     int F, nu, E;
@@ -775,7 +776,7 @@ static __global__ void k_expdown(const DownP p) {
     const block_q8_1 * a = p.actq + (int64_t) j * (p.F / QK8_1);
     for (int i = 0; i < 8; ++i) {
         const float v = wsum(warp_row_dot<T>(p.d, p.srb, er + r0 + i, bpr, a, lane));
-        if (lane == 0) part[j][i] = v * p.wsel[j];
+        if (lane == 0) part[j][i] = v * p.wsel[j] * (p.sc_down ? p.sc_down[e] : 1.0f);
     }
     __syncthreads();
     if (threadIdx.x < 8) {
@@ -1109,7 +1110,7 @@ struct Engine {
                 DownP dp{};
                 const int64_t bd = (int64_t) ggml_type_size((ggml_type) L.down.type);
                 dp.d = L.down.data; dp.srb = (int64_t) L.down.nb1 / bd; dp.sexp = (int64_t) L.down.nb2 / bd;
-                dp.sel = sel; dp.wsel = wsel; dp.actq = actq; dp.y = yexp; dp.F = F; dp.nu = NU; dp.E = E;
+                dp.sel = sel; dp.wsel = wsel; dp.sc_down = L.sc_down; dp.actq = actq; dp.y = yexp; dp.F = F; dp.nu = NU; dp.E = E;
                 if (!down_launch(L.down.type, dim3(E / 8), NU * WS, dp, "experts down")) return false;
                 if (!products({{L.down_s, seg(L.down_s, EPI_INJECT_SH, nullptr)}}, shq, nullptr, m.n_ff_shexp, "shared expert down",
                               yexp, L.gate_inp_s.data ? sgraw : nullptr)) return false;
