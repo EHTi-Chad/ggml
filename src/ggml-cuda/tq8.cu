@@ -8,8 +8,8 @@
 // Here a row whose length is a multiple of 256 values is a whole number of 16-byte pieces (8 blocks are 272 bytes),
 // so each warp copies its row into shared memory with 16-byte asynchronous copies (many in flight), and then
 // multiplies straight from there with the f32 activations (no quantizing: the sums are of the weights exactly as
-// stored times the activations, in f32). Lane j takes value j of every block, so the activations are read 128 bytes
-// at a time.
+// stored times the activations, in f32). Each lane takes 4 values of a block, four blocks a pass, so an activation
+// load is 16 bytes (a check of 8 tokens reads its activations 4 times less often than one value a lane would).
 #include "tq8.cuh"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -44,20 +44,25 @@ static __global__ void k_tq8_mv(const char * __restrict__ w, const int64_t row_b
 #endif
     __syncwarp();
 
+    // Lane L takes values 4*(L%8) .. 4*(L%8)+3 of block b0 + L/8: four blocks a pass, each activation load 16 bytes
     float acc[NCOLS];
 #pragma unroll
     for (int t = 0; t < NCOLS; ++t) {
         acc[t] = 0.0f;
     }
-    const int nb = K / QK8_0;
-    for (int b = 0; b < nb; ++b) {
+    const int nb = K / QK8_0, sub = lane % 8;
+    for (int b0 = 0; b0 < nb; b0 += 4) {
+        const int b = b0 + lane / 8;
         const char * blk = s + (size_t) b * sizeof(block_q8_0);
         const float d = __half2float(*(const half *) blk);
-        const float q = d * (float) (int8_t) blk[2 + lane];        // (the 2-byte scale, then 32 int8 values)
-        const int i = b * QK8_0 + lane;
+        const uint16_t lo = *(const uint16_t *) (blk + 2 + 4 * sub), hi = *(const uint16_t *) (blk + 4 + 4 * sub);
+        const float q0 = d * (float) (int8_t) (lo & 0xff), q1 = d * (float) (int8_t) (lo >> 8);
+        const float q2 = d * (float) (int8_t) (hi & 0xff), q3 = d * (float) (int8_t) (hi >> 8);
+        const int i = b * QK8_0 + 4 * sub;
 #pragma unroll
         for (int t = 0; t < NCOLS; ++t) {
-            acc[t] += q * x[(size_t) t * x_stride + i];
+            const float4 xv = *(const float4 *) (x + (size_t) t * x_stride + i);
+            acc[t] += q0 * xv.x + q1 * xv.y + q2 * xv.z + q3 * xv.w;
         }
     }
 #pragma unroll
@@ -88,7 +93,7 @@ bool ggml_cuda_tq8_supported(const ggml_tensor * src0, const ggml_tensor * src1,
            src1->ne[1] >= 1 && src1->ne[1] <= 8 && src1->ne[2] == 1 && src1->ne[3] == 1 && src1->nb[0] == sizeof(float) &&
            dst->nb[0] == sizeof(float) && dst->ne[1] == src1->ne[1] && dst->ne[2] == 1 && dst->ne[3] == 1 &&
            K % 256 == 0 && K <= 8192 && src0->nb[1] == (size_t) (K / QK8_0) * sizeof(block_q8_0) &&
-           ((uintptr_t) src0->data % 16) == 0;
+           ((uintptr_t) src0->data % 16) == 0 && ((uintptr_t) src1->data % 16) == 0 && src1->nb[1] % 16 == 0;
 #endif
 }
 
