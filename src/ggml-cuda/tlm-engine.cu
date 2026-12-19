@@ -187,10 +187,10 @@ static __device__ __forceinline__ void epi_row(const Segs & p, const Seg & s, in
 
 constexpr int QG_NW = 4;                                   // warps a block (one row a block, as mmvq)
 
-template <ggml_type T>
-static __global__ void __launch_bounds__(QG_NW * WS) k_qgemv(const Segs p) {
+template <ggml_type T, int NW>
+static __global__ void __launch_bounds__(NW * WS) k_qgemv(const Segs p) {
     extern __shared__ char dyn[];
-    __shared__ float sm[QG_NW];
+    __shared__ float sm[NW];
     int si = 0;
     while (si + 1 < p.n && (int) blockIdx.x >= p.start[si + 1]) ++si;
     const Seg & s = p.s[si];
@@ -200,7 +200,7 @@ static __global__ void __launch_bounds__(QG_NW * WS) k_qgemv(const Segs p) {
     if (p.yf) {                                            // the input made q8_1 here (small vectors: no kernel of its own)
         block_q8_1 * yq = (block_q8_1 *) dyn;
         const int nb = p.k / QK8_1;
-        for (int b = threadIdx.x / WS; b < nb; b += QG_NW) {
+        for (int b = threadIdx.x / WS; b < nb; b += NW) {
             const int i = b * QK8_1 + threadIdx.x % WS;
             const float v = p.yg ? silu_f(p.yf[i]) * p.yg[i] : p.yf[i];
             q81_store(yq + b, v);
@@ -209,7 +209,7 @@ static __global__ void __launch_bounds__(QG_NW * WS) k_qgemv(const Segs p) {
         y = yq;
     }
     const int bpr = p.k / qt<T>::qk;
-    const float v = block_row_dot<T, QG_NW>(s.w, s.srb, row, bpr, y, sm);
+    const float v = block_row_dot<T, NW>(s.w, s.srb, row, bpr, y, sm);
     if (threadIdx.x == 0) epi_row(p, s, row, v);
 }
 
@@ -707,7 +707,7 @@ static __global__ void __launch_bounds__(256) k_attcomb(const float * part_o, co
 // ---- the router: softmax over the experts, the top n_used, their weights (renormed, scaled) ----
 // One warp: each lane holds n_expert / 32 probabilities in registers, so the softmax and each round of picking the
 // largest are shuffles only (no block-wide waits).
-constexpr int TOPK_PER = 32;                               // up to 1024 experts
+template <int TOPK_PER>
 static __global__ void __launch_bounds__(32) k_topk(const float * logits, int ne, int nu, int renorm, float wscale, int * sel, float * wsel) {
     const int lane = threadIdx.x;
     float v[TOPK_PER];
@@ -800,27 +800,28 @@ struct DownP {
 };
 template <ggml_type T>
 static __global__ void k_expdown(const DownP p) {
-    __shared__ float part[16][8];
+    constexpr int RB = 4;                                  // rows a block
+    __shared__ float part[16][RB];
     const int lane = threadIdx.x % WS, j = threadIdx.x / WS;
-    const int r0 = blockIdx.x * 8;
+    const int r0 = blockIdx.x * RB;
     constexpr int qk = qt<T>::qk, qi = qt<T>::qi, vdr = qt<T>::vdr, lpb = qi / vdr, bpi = WS / lpb;
     const int bpr = p.F / qk, kqs = vdr * (lane % lpb);
     const int e = p.sel[j];
     const int64_t er = (int64_t) e * p.sexp / p.srb;
     const block_q8_1 * a = p.actq + (int64_t) j * (p.F / QK8_1);
-    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (int kbx = lane / lpb; kbx < bpr; kbx += bpi) {     // the 8 rows' loads together
+    float acc[RB] = {};
+    for (int kbx = lane / lpb; kbx < bpr; kbx += bpi) {     // the rows' loads together
 #pragma unroll
-        for (int i = 0; i < 8; ++i) acc[i] += qt<T>::dot(p.d, a + kbx * (qk / QK8_1), (int) ((er + r0 + i) * p.srb + kbx), kqs);
+        for (int i = 0; i < RB; ++i) acc[i] += qt<T>::dot(p.d, a + kbx * (qk / QK8_1), (int) ((er + r0 + i) * p.srb + kbx), kqs);
     }
     const float wj = p.wsel[j] * (p.sc_down ? p.sc_down[e] : 1.0f);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < RB; ++i) {
         const float v = wsum(acc[i]);
         if (lane == 0) part[j][i] = v * wj;
     }
     __syncthreads();
-    if (threadIdx.x < 8) {
+    if (threadIdx.x < RB) {
         float s = 0.0f;
         for (int jj = 0; jj < p.nu; ++jj) s += part[jj][threadIdx.x];
         p.y[r0 + threadIdx.x] = s;
@@ -965,8 +966,10 @@ struct Engine {
         p.start[p.n] = blocks;
         if (blocks == 0) return true;
         const size_t smem = p.yf ? (size_t) (p.k / QK8_1) * sizeof(block_q8_1) : 0;
+        // few rows of long inputs (the mixers' down/inject: 260 rows of 8192): 8 warps a row, so the card is busier
+        const bool wide = blocks < 1024 && p.k >= 4096;
         switch (type) {
-#define X(T) case T: k_qgemv<T><<<blocks, QG_NW * WS, smem, stream>>>(p); break;
+#define X(T) case T: if (wide) k_qgemv<T, 8><<<blocks, 8 * WS, smem, stream>>>(p); else k_qgemv<T, QG_NW><<<blocks, QG_NW * WS, smem, stream>>>(p); break;
             TLM_QTYPES(X)
 #undef X
             default: return fail(std::string(what) + ": weight type " + ggml_type_name((ggml_type) type) + " isn't read by the engine");
@@ -1144,8 +1147,11 @@ struct Engine {
                 std::vector<std::pair<ggml_tlm_mat, Seg>> l = {{L.router, seg(L.router, EPI_STORE, rlog)}};
                 if (L.gate_inp_s.data) l.push_back({L.gate_inp_s, seg(L.gate_inp_s, EPI_STORE, sgraw)});
                 if (!products(l, hq, h, E, "router")) return false;
-                k_topk<<<1, 32, 0, stream>>>(rlog, m.n_expert, m.n_expert_used, m.expert_renorm,
-                                              m.expert_scale != 0.0f ? m.expert_scale : 1.0f, sel, wsel);
+                {
+                    const float ws = m.expert_scale != 0.0f ? m.expert_scale : 1.0f;
+                    if (m.n_expert <= 256) k_topk<8><<<1, 32, 0, stream>>>(rlog, m.n_expert, m.n_expert_used, m.expert_renorm, ws, sel, wsel);
+                    else                   k_topk<32><<<1, 32, 0, stream>>>(rlog, m.n_expert, m.n_expert_used, m.expert_renorm, ws, sel, wsel);
+                }
                 if (!check("router")) return false;
                 const int F = m.n_ff_exp, NU = m.n_expert_used;
                 ExpP ep{};
@@ -1168,7 +1174,7 @@ struct Engine {
                 const int64_t bd = (int64_t) ggml_type_size((ggml_type) L.down.type);
                 dp.d = L.down.data; dp.srb = (int64_t) L.down.nb1 / bd; dp.sexp = (int64_t) L.down.nb2 / bd;
                 dp.sel = sel; dp.wsel = wsel; dp.sc_down = L.sc_down; dp.actq = actq; dp.y = yexp; dp.F = F; dp.nu = NU; dp.E = E;
-                if (!down_launch(L.down.type, dim3(E / 8), NU * WS, dp, "experts down")) return false;
+                if (!down_launch(L.down.type, dim3(E / 4), NU * WS, dp, "experts down")) return false;
                 if (trace) {                                        // the experts' and shared expert's sum, before it goes in
                     Segs p = segs_base();
                     p.s[0] = seg(L.down_s, EPI_STORE, tbuf); p.n = 1;
