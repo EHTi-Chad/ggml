@@ -13,6 +13,84 @@
 #include <cfloat>
 #include <cmath>
 
+// Single-token split Gemma 4. Compact only the RAM picks, keeping their router order.
+// Reuse the backend's native quantizers, dot products and GeGLU. One parallel region
+// handles both projections, with a single barrier between them.
+bool tierlm_gemma_moe_step(const ggml_tensor * gate_up, const ggml_tensor * down,
+                            const float * x, const int32_t * ids, const float * weights,
+                            int n_used, int n_threads, float * out) {
+#ifndef GGML_USE_OPENMP
+    if (n_threads > 1) return false;
+#endif
+    constexpr int dim = 2816, ff = 704, max_picks = 8;
+    if (!gate_up || !down || !gate_up->data || !down->data || !x || !ids || !weights || !out ||
+        n_used < 1 || n_used > max_picks || n_threads < 1 || n_threads > GGML_MAX_N_THREADS ||
+        (gate_up->buffer && !ggml_backend_buffer_is_host(gate_up->buffer)) ||
+        (down->buffer && !ggml_backend_buffer_is_host(down->buffer)) ||
+        (gate_up->type != GGML_TYPE_Q5_K && gate_up->type != GGML_TYPE_Q6_K) || down->type != GGML_TYPE_Q8_0 ||
+        gate_up->ne[0] != dim || gate_up->ne[1] != 2 * ff || down->ne[0] != ff || down->ne[1] != dim ||
+        gate_up->ne[2] != down->ne[2] || gate_up->ne[3] != 1 || down->ne[3] != 1 ||
+        !ggml_is_contiguous(gate_up) || !ggml_is_contiguous(down)) return false;
+    const auto * gu = ggml_get_type_traits_cpu(gate_up->type);
+    const auto * dn = ggml_get_type_traits_cpu(down->type);
+    if (gu->vec_dot_type != GGML_TYPE_Q8_K || dn->vec_dot_type != GGML_TYPE_Q8_0 ||
+        !gu->vec_dot || !dn->vec_dot || gu->nrows != 1 || dn->nrows != 1) return false;
+    const auto to_q8k = ggml_get_type_traits_cpu(gu->vec_dot_type)->from_float;
+    const auto to_q8 = ggml_get_type_traits_cpu(dn->vec_dot_type)->from_float;
+    if (!to_q8k || !to_q8) return false;
+    const char * gate[max_picks], * proj[max_picks];
+    float scale[max_picks];
+    int count = 0;
+    for (int i = 0; i < n_used; ++i) {
+        if (ids[i] < 0) continue;
+        if (ids[i] >= down->ne[2]) return false;
+        gate[count] = (const char *)gate_up->data + ids[i] * gate_up->nb[2];
+        proj[count] = (const char *)down->data + ids[i] * down->nb[2];
+        scale[count++] = weights[i];
+    }
+    if (!count) return false;
+    constexpr int block = 32, chunks = ff / block;
+    alignas(64) unsigned char qx[4096], qa[max_picks][768];
+    const size_t qbytes = ggml_row_size(GGML_TYPE_Q8_0, block);
+    if (ggml_row_size(GGML_TYPE_Q8_K, dim) > sizeof(qx) || qbytes * chunks > sizeof(qa[0])) return false;
+    to_q8k(x, qx, dim);
+    const size_t gn = gate_up->nb[1], dn_stride = down->nb[1];
+    const auto gate_dot = gu->vec_dot, down_dot = dn->vec_dot;
+#ifdef GGML_USE_OPENMP
+    #pragma omp parallel num_threads(n_threads)
+#endif
+    {
+#ifdef GGML_USE_OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int b = 0; b < count * chunks; ++b) {
+            const int e = b / chunks, k = b % chunks;
+            const char * src = gate[e] + k * block * gn;
+            float g[block], u[block], act[block];
+            for (int r = 0; r < block; ++r) {
+                gate_dot(dim, &g[r], 0, src + r * gn, 0, qx, 0, 1);
+                gate_dot(dim, &u[r], 0, src + (r + ff) * gn, 0, qx, 0, 1);
+            }
+            ggml_vec_geglu_f32(block, act, g, u);
+            to_q8(act, qa[e] + k * qbytes, block);
+        }
+#ifdef GGML_USE_OPENMP
+        #pragma omp for schedule(static) nowait
+#endif
+        for (int r = 0; r < dim; ++r) {
+            float sum = 0;
+            for (int e = 0; e < count; ++e) {
+                float dot;
+                down_dot(ff, &dot, 0, proj[e] + r * dn_stride, 0, qa[e], 0, 1);
+                const volatile float term = dot * scale[e]; // round multiplication before the separate sum
+                sum += term;
+            }
+            out[r] = sum;
+        }
+    }
+    return true;
+}
+
 // ggml_compute_forward_dup
 
 static void ggml_compute_forward_dup_same_cont(

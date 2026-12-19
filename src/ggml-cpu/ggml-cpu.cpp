@@ -1,6 +1,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
+#include "ops.h"
 #include "vec.h"
 #include "repack.h"
 #include "traits.h"
@@ -687,6 +688,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_vec_swiglu_f32") == 0) {
         return (void *)ggml_vec_swiglu_f32;
+    }
+    if (strcmp(name, "tierlm_gemma_moe_step") == 0) {
+        return (void *)tierlm_gemma_moe_step;
     }
 
     // threadpool - TODO:  move to ggml-base

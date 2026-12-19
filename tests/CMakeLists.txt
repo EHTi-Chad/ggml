@@ -168,8 +168,23 @@ target_link_libraries(${TEST_TARGET} PRIVATE ggml Threads::Threads)
 add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
 set_property(TEST ${TEST_TARGET} PROPERTY ENVIRONMENT "LLVM_PROFILE_FILE=${TEST_TARGET}.profraw")
 
+if (GGML_CUDA)
+    add_executable(test-cuda-moe-mailbox test-cuda-moe-mailbox.cpp)
+    target_link_libraries(test-cuda-moe-mailbox PRIVATE ggml)
+    add_test(NAME test-cuda-moe-mailbox COMMAND test-cuda-moe-mailbox)
+    set_tests_properties(test-cuda-moe-mailbox PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+endif()
 
 if (NOT GGML_BACKEND_DL)
+    if (GGML_CPU)
+        add_executable(test-gemma-moe test-gemma-moe.cpp)
+        target_link_libraries(test-gemma-moe PRIVATE ggml)
+        if (GGML_OPENMP_ENABLED)
+            target_compile_definitions(test-gemma-moe PRIVATE GGML_TEST_OPENMP)
+        endif()
+        add_test(NAME test-gemma-moe COMMAND test-gemma-moe)
+    endif()
+
     #
     # test-opt
     set(TEST_TARGET test-opt)
