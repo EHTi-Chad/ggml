@@ -835,6 +835,12 @@ static __global__ void __launch_bounds__(256) k_ple(const PleP p) {
 }
 
 
+template <typename W>
+static __global__ void k_to_f32(const W * src, float * dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = wf<W>(src, i);
+}
+
 // ================================ the host side ================================
 
 static int64_t srb_of(const ggml_tlm_mat & m) { return (int64_t) (m.nb1 / ggml_type_size((ggml_type) m.type)); }
@@ -1177,7 +1183,7 @@ struct Engine {
             if (L.gate_s.type != L.up_s.type || !qtype_ok(L.gate_s.type) || !qtype_ok(L.down_s.type)) return fail("shared expert weights of a type the engine doesn't read");
             if (L.gate_inp_s.data && !qk_ok(L.gate_inp_s, E, "shared expert gate")) return false;
             if (L.ple_key.data && (!qk_ok(L.ple_key, m.ple_heads * m.ple_dim, "PLE key") || !qk_ok(L.ple_value, m.ple_heads * m.ple_dim, "PLE value") ||
-                                   !L.ple_norm_key || !L.ple_norm_query || !L.ple_norm_conv || !L.ple_conv || !L.ple_state)) return false;
+                                   !L.ple_norm_key || !L.ple_norm_query || !L.ple_norm_conv || (!L.ple_conv && !L.ple_conv_raw) || !L.ple_state)) return false;
         }
         if (!m.out_norm || !qk_ok(m.out_down, (int64_t) HC * E, "last mixer down") || !qk_ok(m.out_up, m.hc_rank, "last mixer up") || !qk_ok(m.head, E, "output head"))
             return false;
@@ -1209,7 +1215,21 @@ struct Engine {
                   dalloc(idxk, (size_t) std::max(1, m.n_qsa * m.qsa_dim) * 4) && dalloc(d_step, sizeof(StepIn)) &&
                   halloc(h_step, sizeof(StepIn)) && halloc(h_embd, (size_t) E * 4) && halloc(h_ple, (size_t) std::max(1, m.ple_heads * m.ple_dim) * 4) &&
                   halloc(h_logits, (size_t) m.n_vocab * 4) && halloc(h_idx, (size_t) std::max(1, m.n_qsa * m.qsa_dim) * 4);
-        return ok;
+        if (!ok) return false;
+        // n-gram convolution taps kept in 16 bits: F32 copies (K x HC E numbers a layer)
+        for (ggml_tlm_layer & L : layers) {
+            if (!L.ple_key.data || L.ple_conv) continue;
+            const int64_t n = (int64_t) m.ple_kernel * HC * E;
+            float * f = nullptr;
+            if (!dalloc(f, (size_t) n * 4)) return false;
+            if (L.ple_conv_type == GGML_TYPE_F16) k_to_f32<half><<<(n + 255) / 256, 256, 0, stream>>>((const half *) L.ple_conv_raw, f, n);
+            else if (L.ple_conv_type == GGML_TYPE_BF16) k_to_f32<nv_bfloat16><<<(n + 255) / 256, 256, 0, stream>>>((const nv_bfloat16 *) L.ple_conv_raw, f, n);
+            else return fail("an n-gram convolution of an unexpected type");
+            if (!check("n-gram convolution")) return false;
+            L.ple_conv = f;
+        }
+        cudaStreamSynchronize(stream);
+        return true;
     }
 
     int step(const float * e, const float * pl, int pos, float * out_logits, float * out_idx) {

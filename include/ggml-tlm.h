@@ -93,6 +93,8 @@ struct ggml_tlm_layer {
     const float * ple_norm_conv;
     const float * ple_conv;
     float *       ple_state;
+    const void *  ple_conv_raw;              // (ple_conv not F32: its F16/BF16 numbers, made F32 by the engine; ple_conv null)
+    int           ple_conv_type;
 };
 
 struct ggml_tlm_model {
