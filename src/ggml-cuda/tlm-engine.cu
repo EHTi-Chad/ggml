@@ -140,6 +140,7 @@ enum Epi : int {
     EPI_SILU,           // out[r] = silu(v * scale)
     EPI_SIG2,           // out[r] = 2 sigmoid(v * scale)
     EPI_INJECT,         // X[k E + r] += v * scale * inj[k], every copy k
+    EPI_DNCONV,         // r < cd: DeltaNet's causal convolution of channel r, silu, to cout[r] (state shifted); else out[r] = v scale
     EPI_INJECT_SH,      // X[k E + r] += (v * g + add[r]) * inj[k], g = sigmoid(*gate) (or 1 without one): the shared expert
 };
 
@@ -160,6 +161,17 @@ struct Segs {
     const float * yf;
     const float * yg;          // with yf: the input is silu(yf) * yg (the shared expert's gate and up)
     int   k;                   // the input's length
+    // with yf and nw: yf is the stream's ncopy copies, rms-normed per copy and times nw here (a mixer's norm, fused);
+    // the blocks write the normed numbers to xn too (a slice each)
+    const float * nw;
+    float *       xn;
+    int   ncopy;
+    float eps;
+    // EPI_DNCONV: the convolution's weights [cd][kc] and state [cd][kc - 1]
+    const float * cw;
+    float *       cst;
+    float *       cout;
+    int   cd, kc;
     // what the epilogues write to
     float *       X;
     const float * inj;
@@ -176,6 +188,19 @@ static __device__ __forceinline__ void epi_row(const Segs & p, const Seg & s, in
         case EPI_INJECT: {
             const float t = v * s.scale;
             for (int k = 0; k < p.HC; ++k) p.X[(int64_t) k * p.E + r] += t * p.inj[k];
+        } break;
+        case EPI_DNCONV: {
+            if (r < p.cd) {
+                float * st = p.cst + (int64_t) r * (p.kc - 1);
+                const float * w = p.cw + (int64_t) r * p.kc;
+                float o = v * w[p.kc - 1];
+                for (int k = 0; k < p.kc - 1; ++k) o += st[k] * w[k];
+                for (int k = 0; k < p.kc - 2; ++k) st[k] = st[k + 1];
+                if (p.kc > 1) st[p.kc - 2] = v;
+                p.cout[r] = silu_f(o);
+            } else {
+                s.out[r] = v * s.scale;
+            }
         } break;
         case EPI_INJECT_SH: {
             const float g = p.gate ? sigm_f(*p.gate) : 1.0f;
@@ -200,10 +225,34 @@ static __global__ void __launch_bounds__(NW * WS) k_qgemv(const Segs p) {
     if (p.yf) {                                            // the input made q8_1 here (small vectors: no kernel of its own)
         block_q8_1 * yq = (block_q8_1 *) dyn;
         const int nb = p.k / QK8_1;
-        for (int b = threadIdx.x / WS; b < nb; b += NW) {
-            const int i = b * QK8_1 + threadIdx.x % WS;
-            const float v = p.yg ? silu_f(p.yf[i]) * p.yg[i] : p.yf[i];
-            q81_store(yq + b, v);
+        if (p.nw) {                                        // a mixer's norm: each copy's rms first
+            __shared__ float rs[8];
+            const int L = p.k / p.ncopy;
+            for (int c = 0; c < p.ncopy; ++c) {
+                float ss = 0.0f;
+                for (int i = threadIdx.x * 4; i < L; i += NW * WS * 4) {
+                    const float4 v = *(const float4 *) (p.yf + (int64_t) c * L + i);
+                    ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+                }
+                ss = wsum(ss);
+                if (threadIdx.x % WS == 0) sm[threadIdx.x / WS] = ss;
+                __syncthreads();
+                if (threadIdx.x == 0) { float t = 0.0f; for (int w = 0; w < NW; ++w) t += sm[w]; rs[c] = rsqrtf(t / L + p.eps); }
+                __syncthreads();
+            }
+            const int chunk = (p.k + gridDim.x - 1) / gridDim.x, c0 = blockIdx.x * chunk;
+            for (int b = threadIdx.x / WS; b < nb; b += NW) {
+                const int i = b * QK8_1 + threadIdx.x % WS;
+                const float v = p.yf[i] * rs[i / L] * p.nw[i];
+                if (p.xn && i >= c0 && i < c0 + chunk) p.xn[i] = v;
+                q81_store(yq + b, v);
+            }
+        } else {
+            for (int b = threadIdx.x / WS; b < nb; b += NW) {
+                const int i = b * QK8_1 + threadIdx.x % WS;
+                const float v = p.yg ? silu_f(p.yf[i]) * p.yg[i] : p.yf[i];
+                q81_store(yq + b, v);
+            }
         }
         __syncthreads();
         y = yq;
@@ -426,16 +475,42 @@ static __global__ void k_dnconv(const float * proj, const float * ba, const floa
 // The memory's step for one value head (state S x S, kept transposed: M[j S + i] = S[i][j], as ggml keeps it):
 //   M *= exp(g);  delta[j] = (v[j] - M[j] . k) beta;  M[j] += delta[j] k;  o[j] = M[j] . q / sqrt(S)
 // A block a head and a quarter of its rows (4 warps, 8 rows each, their loads together); S = 128 (4 numbers a lane).
-static __global__ void __launch_bounds__(128) k_dnrec(float * state, const float * dq, const float * dk, const float * dv,
-                                                      const float * beta, const float * dec, float * o, int Hk) {
+struct DnP {
+    float * state;
+    const float * dq, * dk, * dv, * beta, * dec;    // apart: from k_dnconv
+    const float * cv, * ba, * dt, * A;              // fused: the convolution's output (q, k, v; q and k not normed yet)
+    float * o;
+    // fused: the last of a head's 4 blocks makes the gated norm and its q8_1 (no k_dngate)
+    const float * z, * norm_w; block_q8_1 * oq; int * cnt; int sig_gate;
+    int Hk, Hv;
+    float eps;
+};
+template <bool F>
+static __global__ void __launch_bounds__(128) k_dnrec(const DnP p) {
     constexpr int S = 128, RW = 8;
-    const int iv = blockIdx.x, kh = iv % Hk;
+    const int iv = blockIdx.x, kh = iv % p.Hk;
     const int lane = threadIdx.x % WS, wk = threadIdx.x / WS;
-    const float4 q4 = ((const float4 *) (dq + kh * S))[lane];
-    const float4 k4 = ((const float4 *) (dk + kh * S))[lane];
-    const float eg = expf(dec[iv]), bt = beta[iv];
+    float4 q4, k4;
+    float eg, bt;
+    const float * dv;
+    if constexpr (F) {
+        q4 = ((const float4 *) (p.cv + kh * S))[lane];
+        k4 = ((const float4 *) (p.cv + (p.Hk + kh) * S))[lane];
+        const float rq = rsqrtf(wsum(q4.x * q4.x + q4.y * q4.y + q4.z * q4.z + q4.w * q4.w) + p.eps);
+        const float rk = rsqrtf(wsum(k4.x * k4.x + k4.y * k4.y + k4.z * k4.z + k4.w * k4.w) + p.eps);
+        q4.x *= rq; q4.y *= rq; q4.z *= rq; q4.w *= rq;
+        k4.x *= rk; k4.y *= rk; k4.z *= rk; k4.w *= rk;
+        bt = sigm_f(p.ba[iv]);
+        eg = expf(softplus_f(p.ba[p.Hv + iv] + p.dt[iv]) * p.A[iv]);
+        dv = p.cv + 2 * p.Hk * S;
+    } else {
+        q4 = ((const float4 *) (p.dq + kh * S))[lane];
+        k4 = ((const float4 *) (p.dk + kh * S))[lane];
+        eg = expf(p.dec[iv]); bt = p.beta[iv];
+        dv = p.dv;
+    }
     const float qs = rsqrtf((float) S);
-    float * M = state + (int64_t) iv * S * S;
+    float * M = p.state + (int64_t) iv * S * S;
     const int j0 = blockIdx.y * 32 + wk * RW;
     float4 m[RW];
 #pragma unroll
@@ -449,7 +524,24 @@ static __global__ void __launch_bounds__(128) k_dnrec(float * state, const float
         x.x += d * k4.x; x.y += d * k4.y; x.z += d * k4.z; x.w += d * k4.w;
         const float sq = wsum(x.x * q4.x + x.y * q4.y + x.z * q4.z + x.w * q4.w);
         ((float4 *) (M + (int64_t) (j0 + r) * S))[lane] = x;
-        if (lane == 0) o[iv * S + j0 + r] = sq * qs;
+        if (lane == 0) p.o[iv * S + j0 + r] = sq * qs;
+    }
+    if constexpr (F) {
+        __shared__ int last;
+        __shared__ float scratch[32];
+        __threadfence();                                   // (each lane 0's outputs seen by the head's last block)
+        __syncthreads();
+        if (threadIdx.x == 0) last = atomicAdd(p.cnt + iv, 1) == (int) gridDim.y - 1;
+        __syncthreads();
+        if (!last) return;
+        __threadfence();
+        const int j = threadIdx.x;
+        const float v = ((const volatile float *) p.o)[iv * S + j];
+        const float ss = bsum(v * v, scratch);
+        const float zz = p.z[iv * S + j];
+        const float val = v * rsqrtf(ss / S + p.eps) * p.norm_w[j] * (p.sig_gate ? sigm_f(zz) : silu_f(zz));
+        q81_store(p.oq + (iv * S + j) / QK8_1, val);
+        if (j == 0) p.cnt[iv] = 0;
     }
 }
 
@@ -922,6 +1014,8 @@ struct Engine {
     std::vector<ggml_tlm_layer> layers;
     std::string err;
     bool graphs = true;
+    const ggml_tlm_layer * dn_next = nullptr;  // set for DeltaNet's in products: EPI_DNCONV segs convolve with its weights
+    const float * nrm_w = nullptr;   // set for a mixer's down products: qgemv norms the stream itself (no k_hcnorm)
     const TopkP * tk_next = nullptr; // set for the router's product: fgemv picks the experts too (and clears it)
     bool trace = false;          // TIERLM_ENGINE_TRACE=1: each layer's results summed, as TIERLM_TRACE prints ggml's (no graph)
     cudaGraphExec_t exec = nullptr;
@@ -929,13 +1023,13 @@ struct Engine {
 
     // working memory on the card
     float *X = nullptr, *tbuf = nullptr, *gmix = nullptr, *xn = nullptr, *sd = nullptr, *inj = nullptr, *h = nullptr;
-    float *proj = nullptr, *dno = nullptr, *ba = nullptr, *dq = nullptr, *dk = nullptr, *dv = nullptr, *beta = nullptr, *dec = nullptr;
+    float *proj = nullptr, *dno = nullptr, *ba = nullptr, *dq = nullptr, *dk = nullptr, *dv = nullptr, *beta = nullptr, *dec = nullptr, *dcv = nullptr;
     float *qg = nullptr, *kk = nullptr, *vv = nullptr, *qbuf = nullptr, *iq = nullptr, *ik = nullptr, *iqbuf = nullptr, *score = nullptr;
     float *part_o = nullptr, *part_m = nullptr, *part_l = nullptr;
     float *rlog = nullptr, *shg = nullptr, *shu = nullptr, *sgraw = nullptr, *wsel = nullptr, *yexp = nullptr, *ysh = nullptr, *logits = nullptr, *pkey = nullptr, *pval = nullptr;
     float *embd = nullptr, *ple = nullptr, *idxk = nullptr;
     block_q8_1 *xq = nullptr, *hq = nullptr, *oq = nullptr, *actq = nullptr, *shq = nullptr;
-    int *sel = nullptr, *qsel = nullptr, *qinfo = nullptr, *mixcnt = nullptr, *tkcnt = nullptr;
+    int *sel = nullptr, *qsel = nullptr, *qinfo = nullptr, *mixcnt = nullptr, *tkcnt = nullptr, *dncnt = nullptr;
     StepIn * d_step = nullptr;
     std::vector<void *> allocs;
     // pinned host memory: the step's inputs and outputs (the graph copies from and to these)
@@ -992,6 +1086,11 @@ struct Engine {
 
     // Matrices of one type reading the same input (q8_1 y, or floats yf made q8_1 in each block).
     bool qgemv(Segs p, int type, const char * what) {
+        if (dn_next) {
+            p.cw = dn_next->conv_w; p.cst = dn_next->conv_state; p.cout = dcv;
+            p.cd = 2 * m.ssm_state * m.ssm_k_heads + m.ssm_state * m.ssm_v_heads; p.kc = m.ssm_conv;
+        }
+        if (nrm_w) { p.y = nullptr; p.yf = X; p.yg = nullptr; p.nw = nrm_w; p.xn = xn; p.ncopy = m.hc; p.eps = m.rms_eps; }
         int blocks = 0;
         for (int i = 0; i < p.n; ++i) { p.start[i] = blocks; blocks += p.s[i].rows; }
         p.start[p.n] = blocks;
@@ -1061,8 +1160,13 @@ struct Engine {
     bool mixer(const ggml_tlm_mixer & mx, bool inject, const char * what) {
         const int E = m.n_embd, HC = m.hc, rank = m.hc_rank;
         const float s = m.hc_prescaled ? 1.0f : 1.0f / HC;
-        k_hcnorm<<<HC * (E / 256), 256, 0, stream>>>(X, mx.norm, xn, xq, E, m.rms_eps);
-        if (!check(what)) return false;
+        // the norm inside the down products when they're all block types (TIERLM_ENGINE_FUSE=0: its own kernel)
+        const bool fn = fuse_on() && HC <= 8 && E % 1024 == 0 &&
+                        (mx.di.data ? qtype_ok(mx.di.type) : qtype_ok(mx.down.type) && (!inject || qtype_ok(mx.inj.type)));
+        if (!fn) {
+            k_hcnorm<<<HC * (E / 256), 256, 0, stream>>>(X, mx.norm, xn, xq, E, m.rms_eps);
+            if (!check(what)) return false;
+        }
         std::vector<std::pair<ggml_tlm_mat, Seg>> l;
         if (mx.di.data) {
             l.push_back({mx.di, seg(mx.di, EPI_SILU, sd, s, 0, rank)});
@@ -1071,7 +1175,10 @@ struct Engine {
             l.push_back({mx.down, seg(mx.down, EPI_SILU, sd, s)});
             if (inject) l.push_back({mx.inj, seg(mx.inj, EPI_SIG2, inj, s)});
         }
-        if (!products(l, xq, xn, HC * E, what)) return false;
+        if (fn) nrm_w = mx.norm;
+        const bool ok = products(l, xq, xn, HC * E, what);
+        nrm_w = nullptr;
+        if (!ok) return false;
         const size_t smem = (size_t) (rank / QK8_1) * sizeof(block_q8_1);
         switch (mx.up.type) {
 #define X(T) case T: k_hcmix<T><<<dim3(E / 32, HC), MIX_NW * WS, smem, stream>>>(mx.up.data, srb_of(mx.up), sd, rank, xn, gmix, mixcnt, h, hq, E, HC, s); break;
@@ -1125,16 +1232,32 @@ struct Engine {
             if (!mixer(L.mix_attn, true, "attention mixer")) return false;
             tr("mix_attn", li, h, E); tr("inj_attn", li, inj, HC);
             if (L.kind == GGML_TLM_DELTANET) {
+                // fused (TIERLM_ENGINE_FUSE=0: apart): the convolution in the in products' epilogue, the l2 norms and
+                // beta/decay in the memory's step, and the gated norm by each head's last block there
+                const bool fd = fuse_on() && qtype_ok(L.qkvz.data ? L.qkvz.type : L.qkv.type) && m.ssm_conv >= 1;
+                const int ce = fd ? EPI_DNCONV : EPI_STORE;
                 std::vector<std::pair<ggml_tlm_mat, Seg>> l;
-                if (L.qkvz.data) l.push_back({L.qkvz, seg(L.qkvz, EPI_STORE, proj)});
-                else { l.push_back({L.qkv, seg(L.qkv, EPI_STORE, proj)}); l.push_back({L.z, seg(L.z, EPI_STORE, proj + CD)}); }
+                if (L.qkvz.data) l.push_back({L.qkvz, seg(L.qkvz, ce, proj)});
+                else { l.push_back({L.qkv, seg(L.qkv, ce, proj)}); l.push_back({L.z, seg(L.z, EPI_STORE, proj + CD)}); }
                 if (L.ba.data) l.push_back({L.ba, seg(L.ba, EPI_STORE, ba)});
                 else { l.push_back({L.beta, seg(L.beta, EPI_STORE, ba)}); l.push_back({L.alpha, seg(L.alpha, EPI_STORE, ba + Hv)}); }
-                if (!products(l, hq, h, E, "DeltaNet in")) return false;
-                k_dnconv<<<CD / S, S, 0, stream>>>(proj, ba, L.conv_w, L.conv_state, L.dt, L.a, dq, dk, dv, beta, dec, S, Hk, Hv, m.ssm_conv, m.rms_eps);
-                if (!check("DeltaNet convolution")) return false;
-                k_dnrec<<<dim3(Hv, 4), 128, 0, stream>>>(L.ssm_state, dq, dk, dv, beta, dec, dno, Hk);
-                k_dngate<<<Hv, 128, 0, stream>>>(dno, proj + CD, L.ssm_norm, oq, m.rms_eps, m.dn_sigmoid_gate);
+                if (fd) dn_next = &L;
+                const bool okp = products(l, hq, h, E, "DeltaNet in");
+                dn_next = nullptr;
+                if (!okp) return false;
+                DnP dp{};
+                dp.state = L.ssm_state; dp.o = dno; dp.Hk = Hk; dp.Hv = Hv; dp.eps = m.rms_eps;
+                if (fd) {
+                    dp.cv = dcv; dp.ba = ba; dp.dt = L.dt; dp.A = L.a;
+                    dp.z = proj + CD; dp.norm_w = L.ssm_norm; dp.oq = oq; dp.cnt = dncnt; dp.sig_gate = m.dn_sigmoid_gate;
+                    k_dnrec<true><<<dim3(Hv, 4), 128, 0, stream>>>(dp);
+                } else {
+                    k_dnconv<<<CD / S, S, 0, stream>>>(proj, ba, L.conv_w, L.conv_state, L.dt, L.a, dq, dk, dv, beta, dec, S, Hk, Hv, m.ssm_conv, m.rms_eps);
+                    if (!check("DeltaNet convolution")) return false;
+                    dp.dq = dq; dp.dk = dk; dp.dv = dv; dp.beta = beta; dp.dec = dec;
+                    k_dnrec<false><<<dim3(Hv, 4), 128, 0, stream>>>(dp);
+                    k_dngate<<<Hv, 128, 0, stream>>>(dno, proj + CD, L.ssm_norm, oq, m.rms_eps, m.dn_sigmoid_gate);
+                }
                 if (!check("DeltaNet memory")) return false;
                 if (trace) { if (!products({{L.ssm_out, seg(L.ssm_out, EPI_STORE, tbuf)}}, oq, nullptr, S * Hv, "trace")) return false; tr("attn_out", li, tbuf, E); }
                 if (!products({{L.ssm_out, seg(L.ssm_out, EPI_INJECT, nullptr)}}, oq, nullptr, S * Hv, "DeltaNet out")) return false;
@@ -1335,7 +1458,7 @@ struct Engine {
         bool ok = dalloc(X, (size_t) HC * E * 4) && dalloc(tbuf, (size_t) HC * E * 4) && dalloc(gmix, (size_t) HC * E * 4) && dalloc(mixcnt, (size_t) (E / 32) * 4) && dalloc(tkcnt, 16) && dalloc(xn, (size_t) HC * E * 4) && dalloc(xq, (size_t) HC * E / QK8_1 * sizeof(block_q8_1)) &&
                   dalloc(sd, (size_t) m.hc_rank * 4) && dalloc(inj, 64) && dalloc(h, (size_t) E * 4) && dalloc(hq, (size_t) E / QK8_1 * sizeof(block_q8_1)) &&
                   dalloc(proj, (size_t) projn * 4) && dalloc(dno, (size_t) S * Hv * 4) && dalloc(ba, (size_t) 2 * Hv * 4) && dalloc(dq, (size_t) S * Hk * 4) && dalloc(dk, (size_t) S * Hk * 4) &&
-                  dalloc(dv, (size_t) S * Hv * 4) && dalloc(beta, (size_t) Hv * 4) && dalloc(dec, (size_t) Hv * 4) &&
+                  dalloc(dv, (size_t) S * Hv * 4) && dalloc(beta, (size_t) Hv * 4) && dalloc(dec, (size_t) Hv * 4) && dalloc(dcv, (size_t) CD * 4) && dalloc(dncnt, (size_t) Hv * 4) &&
                   dalloc(oq, (size_t) on_n / QK8_1 * sizeof(block_q8_1)) &&
                   dalloc(qg, (size_t) 2 * nq * 4) && dalloc(kk, (size_t) m.n_head_kv * hd * 4) && dalloc(vv, (size_t) m.n_head_kv * hd * 4) &&
                   dalloc(qbuf, (size_t) nq * 4) && dalloc(iq, (size_t) std::max(1, m.qsa_heads * m.qsa_dim) * 4) && dalloc(ik, (size_t) std::max(1, m.qsa_dim) * 4) &&
