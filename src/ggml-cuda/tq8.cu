@@ -70,7 +70,7 @@ static __global__ void k_tq8_mv(const char * __restrict__ w, const int64_t row_b
         float v = acc[t];
 #pragma unroll
         for (int o = WARP_SIZE / 2; o > 0; o >>= 1) {
-            v += __shfl_xor_sync(0xffffffff, v, o);
+            v += __shfl_xor_sync(0xffffffff, v, o, WARP_SIZE);
         }
         if (lane == 0) {
             dst[(size_t) t * dst_stride + row] = v;
