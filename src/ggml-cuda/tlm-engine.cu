@@ -230,6 +230,7 @@ static __global__ void __launch_bounds__(NW * WS) k_qgemv(const Segs p) {
         y = yq;
     }
     const bool dnc = s.epi == EPI_DNCONV && row < p.cd;
+    const bool inj = s.epi == EPI_INJECT && ks == 1;
     float pre[2 * DN_KC_MAX];
     if (dnc && threadIdx.x == 0) {                         // the convolution's numbers, read while the row's dot runs
 #pragma unroll
@@ -238,9 +239,23 @@ static __global__ void __launch_bounds__(NW * WS) k_qgemv(const Segs p) {
             pre[DN_KC_MAX + k] = k < p.kc - 1 ? p.cst[(int64_t) row * (p.kc - 1) + k] : 0.0f;
         }
     }
+    if (inj && threadIdx.x == 0) {                         // the copies' numbers and their shares, the same way
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            pre[k] = k < p.HC ? p.X[(int64_t) k * p.E + row] : 0.0f;
+            pre[8 + k] = k < p.HC ? p.inj[k] : 0.0f;
+        }
+    }
     const int bpr = p.k / qt<T>::qk / ks, kb0 = part * bpr;
     const float v = block_row_dot<T, NW>(s.w, s.srb, row, bpr, y + kb0 * (qt<T>::qk / QK8_1), sm, kb0);
-    if (threadIdx.x == 0) { if (dnc) dnconv_row(p, row, v, pre); else epi_row(p, s, row, v); }
+    if (threadIdx.x == 0) {
+        if (dnc) dnconv_row(p, row, v, pre);
+        else if (inj) {
+            const float t = v * s.scale;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) if (k < p.HC) p.X[(int64_t) k * p.E + row] = pre[k] + t * 2.0f * sigm_f(pre[8 + k]);
+        } else epi_row(p, s, row, v);
+    }
 }
 
 // Float weights (F32, F16, BF16) times a float vector: a warp a row, four rows a block.
@@ -848,7 +863,7 @@ static __global__ void __launch_bounds__(256) k_attcomb(const float * part_o, co
 // Small blocks so every SM gets work. silu(gate) up goes to actf; the last of a 32-row group's 4 blocks (a counter
 // per group, set back to 0 by it) makes the group's q8_1 block. gate_up (one tensor: gate rows then up rows) or gate
 // and up apart. Each pick's scale (NVFP4 files) times gate and up.
-constexpr int GU_RB = 8;
+constexpr int GU_RB = 2, GU_WPR = 4;              // rows a block, warps a row
 struct ExpP {
     const void * gu; int64_t gu_srb, gu_sexp;   // in blocks: a row, an expert
     const void * g;  int64_t g_srb, g_sexp;
@@ -863,14 +878,16 @@ struct ExpP {
 };
 
 template <ggml_type T>
-static __global__ void __launch_bounds__(GU_RB * WS) k_expgu(const ExpP p) {
-    constexpr int qk = qt<T>::qk, qi = qt<T>::qi, vdr = qt<T>::vdr, lpb = qi / vdr, bpi = WS / lpb;
+static __global__ void __launch_bounds__(GU_RB * GU_WPR * WS) k_expgu(const ExpP p) {
+    constexpr int qk = qt<T>::qk, qi = qt<T>::qi, vdr = qt<T>::vdr, lpb = qi / vdr, bpi = GU_WPR * WS / lpb;
     __shared__ int last;
+    __shared__ float red[GU_RB][GU_WPR][2];
     const int j = blockIdx.y;
     const int e = p.sel ? p.sel[j] : 0;
     const int lane = threadIdx.x % WS, wk = threadIdx.x / WS;
-    const int f = blockIdx.x * GU_RB + wk;
-    const int bpr = p.K / qk, kqs = vdr * (lane % lpb);
+    const int rr = wk / GU_WPR, t = threadIdx.x % (GU_WPR * WS);  // the block's row, the thread's place in it
+    const int f = blockIdx.x * GU_RB + rr;
+    const int bpr = p.K / qk, kqs = vdr * (t % lpb);
     const void * wg, * wu;
     int64_t bg, bu;                                         // the two rows' first blocks
     if (p.gu) {
@@ -881,15 +898,21 @@ static __global__ void __launch_bounds__(GU_RB * WS) k_expgu(const ExpP p) {
         wu = p.u; bu = ((int64_t) e * p.u_sexp / p.u_srb + f) * p.u_srb;
     }
     float gv = 0.0f, uv = 0.0f;
-    for (int kbx = lane / lpb; kbx < bpr; kbx += bpi) {
+    for (int kbx = t / lpb; kbx < bpr; kbx += bpi) {
         const block_q8_1 * y = p.hq + kbx * (qk / QK8_1);
         gv += qt<T>::dot(wg, y, (int) (bg + kbx), kqs);
         uv += qt<T>::dot(wu, y, (int) (bu + kbx), kqs);
     }
     gv = wsum(gv); uv = wsum(uv);
+    if (lane == 0) { red[rr][wk % GU_WPR][0] = gv; red[rr][wk % GU_WPR][1] = uv; }
+    __syncthreads();
+    if (t == 0) {
+        gv = 0.0f; uv = 0.0f;
+        for (int w = 0; w < GU_WPR; ++w) { gv += red[rr][w][0]; uv += red[rr][w][1]; }
+    }
     if (p.gu) { if (p.sc_gu) { gv *= p.sc_gu[e]; uv *= p.sc_gu[e]; } }
     else { if (p.sc_g) gv *= p.sc_g[e]; if (p.sc_u) uv *= p.sc_u[e]; }
-    if (lane == 0) p.actf[(int64_t) j * p.F + f] = silu_f(gv) * uv;
+    if (t == 0) p.actf[(int64_t) j * p.F + f] = silu_f(gv) * uv;
     __threadfence();
     __syncthreads();
     int * c = p.cnt + (int64_t) j * (p.F / QK8_1) + (blockIdx.x * GU_RB) / QK8_1;
@@ -922,6 +945,13 @@ static __global__ void k_expdown(const DownP p) {
     const int r0 = blockIdx.x * RB;
     constexpr int qk = qt<T>::qk, qi = qt<T>::qi, vdr = qt<T>::vdr, lpb = qi / vdr, bpi = WS / lpb;
     const int bpr = p.F / qk, kqs = vdr * (lane % lpb);
+    float px[8], pysh = 0.0f, psg = 0.0f;         // the epilogue's numbers, read while the dots run
+    if (threadIdx.x < RB) {
+        const int r = r0 + threadIdx.x;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) px[k] = k < p.HC ? p.X[(int64_t) k * p.E + r] : 0.0f;
+        if (p.ysh) { pysh = p.ysh[r]; psg = p.sg ? *p.sg : 0.0f; }
+    }
     const int e = p.sel[j];
     const int64_t er = (int64_t) e * p.sexp / p.srb;
     const block_q8_1 * a = p.actq + (int64_t) j * (p.F / QK8_1);
@@ -942,8 +972,9 @@ static __global__ void k_expdown(const DownP p) {
         float s = 0.0f;
         for (int jj = 0; jj < p.nu; ++jj) s += part[jj][threadIdx.x];
         if (p.y) p.y[r] = s;
-        if (p.ysh) s += (p.sg ? sigm_f(*p.sg) : 1.0f) * p.ysh[r];
-        for (int k = 0; k < p.HC; ++k) p.X[(int64_t) k * p.E + r] += s * 2.0f * sigm_f(p.inj[k]);
+        if (p.ysh) s += (p.sg ? sigm_f(psg) : 1.0f) * pysh;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) if (k < p.HC) p.X[(int64_t) k * p.E + r] = px[k] + s * 2.0f * sigm_f(p.inj[k]);
     }
 }
 
@@ -1202,7 +1233,7 @@ struct Engine {
 
     bool gu_launch(int type, dim3 grid, const ExpP & p, const char * what) {
         switch (type) {
-#define X(T) case T: k_expgu<T><<<grid, GU_RB * WS, 0, stream>>>(p); break;
+#define X(T) case T: k_expgu<T><<<grid, GU_RB * GU_WPR * WS, 0, stream>>>(p); break;
             TLM_QTYPES(X)
 #undef X
             default: return fail(std::string(what) + ": expert weights of type " + ggml_type_name((ggml_type) type));
@@ -1414,6 +1445,7 @@ struct Engine {
         if (m.n_head % m.n_head_kv || m.n_head / m.n_head_kv > ATT_GMAX) return fail("more than 16 query heads a key/value head");
         if (m.n_rot > hd || m.n_rot % 2) return fail("an unexpected rotation width");
         if (m.n_qsa > 0 && (m.qsa_dim % 32 || m.qsa_dim > 256 || m.qsa_dim < m.n_rot)) return fail("an unexpected QSA indexer width");
+        if (m.hc < 1 || m.hc > 8) return fail("more than 8 stream copies");
         if (m.n_expert > 1024 || m.n_expert_used > 16 || m.n_ff_exp % 32 || m.n_ff_shexp % 32) return fail("unexpected expert sizes");
         if (m.ple_heads > 0 && (m.ple_heads * m.ple_dim) % 32) return fail("unexpected n-gram embedding sizes");
         auto qk_ok = [&](const ggml_tlm_mat & w, int64_t k, const char * what) {
