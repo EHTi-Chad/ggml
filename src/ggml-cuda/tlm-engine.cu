@@ -111,13 +111,13 @@ static __device__ __forceinline__ float warp_row_dot(const void * vx, int64_t sr
 
 // The same for a whole block of NW warps on one row (as mmvq's one-column kernel): partial sums, then summed.
 template <ggml_type T, int NW>
-static __device__ __forceinline__ float block_row_dot(const void * vx, int64_t srb, int64_t row, int bpr, const block_q8_1 * y, float * sm) {
+static __device__ __forceinline__ float block_row_dot(const void * vx, int64_t srb, int64_t row, int bpr, const block_q8_1 * y, float * sm, int kb0 = 0) {
     constexpr int qk = qt<T>::qk, qi = qt<T>::qi, vdr = qt<T>::vdr;
     constexpr int bpi = vdr * NW * WS / qi;
     const int tid = threadIdx.x;
     float acc = 0.0f;
     const int kqs = vdr * (tid % (qi / vdr));
-    const int64_t base = row * srb;
+    const int64_t base = row * srb + kb0;
     for (int kbx = tid / (qi / vdr); kbx < bpr; kbx += bpi) {
         acc += qt<T>::dot(vx, y + kbx * (qk / QK8_1), (int) (base + kbx), kqs);
     }
@@ -139,9 +139,10 @@ enum Epi : int {
     EPI_STORE = 0,      // out[r] = v * scale
     EPI_SILU,           // out[r] = silu(v * scale)
     EPI_SIG2,           // out[r] = 2 sigmoid(v * scale)
-    EPI_INJECT,         // X[k E + r] += v * scale * inj[k], every copy k
+    EPI_ADD,            // out[r] += v * scale (atomic: a row's parts from split-K blocks; out zeroed before)
+    EPI_INJECT,         // X[k E + r] += v * scale * 2 sigmoid(inj[k]), every copy k (inj: the mixer's raw sums)
     EPI_DNCONV,         // r < cd: DeltaNet's causal convolution of channel r, silu, to cout[r] (state shifted); else out[r] = v scale
-    EPI_INJECT_SH,      // X[k E + r] += (v * g + add[r]) * inj[k], g = sigmoid(*gate) (or 1 without one): the shared expert
+    EPI_INJECT_SH,      // X[k E + r] += (v * g + add[r]) * 2 sigmoid(inj[k]), g = sigmoid(*gate) (or 1 without one): the shared expert
 };
 
 struct Seg {
@@ -161,6 +162,7 @@ struct Segs {
     const float * yf;
     const float * yg;          // with yf: the input is silu(yf) * yg (the shared expert's gate and up)
     int   k;                   // the input's length
+    int   ks;                  // (0/1: whole rows) parts a row, a block each (EPI_ADD segs: the parts add up)
     // EPI_DNCONV: the convolution's weights [cd][kc] and state [cd][kc - 1]
     const float * cw;
     float *       cst;
@@ -189,15 +191,16 @@ static __device__ __forceinline__ void epi_row(const Segs & p, const Seg & s, in
         case EPI_STORE:  s.out[r] = v * s.scale; break;
         case EPI_SILU:   s.out[r] = silu_f(v * s.scale); break;
         case EPI_SIG2:   s.out[r] = 2.0f * sigm_f(v * s.scale); break;
+        case EPI_ADD:    atomicAdd(s.out + r, v * s.scale); break;
         case EPI_INJECT: {
             const float t = v * s.scale;
-            for (int k = 0; k < p.HC; ++k) p.X[(int64_t) k * p.E + r] += t * p.inj[k];
+            for (int k = 0; k < p.HC; ++k) p.X[(int64_t) k * p.E + r] += t * 2.0f * sigm_f(p.inj[k]);
         } break;
         case EPI_DNCONV: s.out[r] = v * s.scale; break;   // (rows < cd: dnconv_row, with weights read early)
         case EPI_INJECT_SH: {
             const float g = p.gate ? sigm_f(*p.gate) : 1.0f;
             const float t = v * g + p.add[r];
-            for (int k = 0; k < p.HC; ++k) p.X[(int64_t) k * p.E + r] += t * p.inj[k];
+            for (int k = 0; k < p.HC; ++k) p.X[(int64_t) k * p.E + r] += t * 2.0f * sigm_f(p.inj[k]);
         } break;
     }
 }
@@ -211,7 +214,8 @@ static __global__ void __launch_bounds__(NW * WS) k_qgemv(const Segs p) {
     int si = 0;
     while (si + 1 < p.n && (int) blockIdx.x >= p.start[si + 1]) ++si;
     const Seg & s = p.s[si];
-    const int row = blockIdx.x - p.start[si];
+    const int ks = p.ks > 1 ? p.ks : 1;
+    const int row = (blockIdx.x - p.start[si]) / ks, part = (blockIdx.x - p.start[si]) % ks;
     if (row >= s.rows) return;
     const block_q8_1 * y = p.y;
     if (p.yf) {                                            // the input made q8_1 here (small vectors: no kernel of its own)
@@ -234,8 +238,8 @@ static __global__ void __launch_bounds__(NW * WS) k_qgemv(const Segs p) {
             pre[DN_KC_MAX + k] = k < p.kc - 1 ? p.cst[(int64_t) row * (p.kc - 1) + k] : 0.0f;
         }
     }
-    const int bpr = p.k / qt<T>::qk;
-    const float v = block_row_dot<T, NW>(s.w, s.srb, row, bpr, y, sm);
+    const int bpr = p.k / qt<T>::qk / ks, kb0 = part * bpr;
+    const float v = block_row_dot<T, NW>(s.w, s.srb, row, bpr, y + kb0 * (qt<T>::qk / QK8_1), sm, kb0);
     if (threadIdx.x == 0) { if (dnc) dnconv_row(p, row, v, pre); else epi_row(p, s, row, v); }
 }
 
@@ -353,8 +357,13 @@ static __global__ void k_embed(float * X, const float * embd, int E, int HC) {
 // ---- a stream mixer's norm: every copy RMS-normed on its own, times w [HC E]; floats and q8_1 ----
 // A block per copy and 256 of its numbers (each block sums its copy's squares itself: 8 KB from cache), so the norm
 // is spread over the card instead of HC blocks.
-static __global__ void __launch_bounds__(256) k_hcnorm(const float * X, const float * w, float * xn, block_q8_1 * xq, int E, float eps) {
+static __global__ void __launch_bounds__(256) k_hcnorm(const float * X, const float * w, float * xn, block_q8_1 * xq, int E, float eps,
+                                                       float * z0, int n0, float * z1, int n1) {
     __shared__ float scratch[32];
+    if (blockIdx.x == 0) {                                 // the down products' sums start at 0 (they add their parts)
+        for (int i = threadIdx.x; i < n0; i += blockDim.x) z0[i] = 0.0f;
+        for (int i = threadIdx.x; i < n1; i += blockDim.x) z1[i] = 0.0f;
+    }
     const int chunks = E / 256;
     const int k = blockIdx.x / chunks, c = blockIdx.x % chunks;
     const float * x = X + (int64_t) k * E;
@@ -380,7 +389,7 @@ static __global__ void __launch_bounds__(MIX_NW * WS) k_hcmix(const void * up, i
     block_q8_1 * yq = (block_q8_1 *) dyn;                  // rank / 32 blocks
     __shared__ int last;
     const int lane = threadIdx.x % WS, wid = threadIdx.x / WS;
-    for (int b = wid; b < rank / QK8_1; b += MIX_NW) q81_store(yq + b, sd[b * QK8_1 + lane]);
+    for (int b = wid; b < rank / QK8_1; b += MIX_NW) q81_store(yq + b, silu_f(sd[b * QK8_1 + lane]));   // (sd: raw sums)
     __syncthreads();
     const int grp = blockIdx.x, k = blockIdx.y;
     const int e0 = grp * 32 + wid * MIX_RPW;
@@ -934,7 +943,7 @@ static __global__ void k_expdown(const DownP p) {
         for (int jj = 0; jj < p.nu; ++jj) s += part[jj][threadIdx.x];
         if (p.y) p.y[r] = s;
         if (p.ysh) s += (p.sg ? sigm_f(*p.sg) : 1.0f) * p.ysh[r];
-        for (int k = 0; k < p.HC; ++k) p.X[(int64_t) k * p.E + r] += s * p.inj[k];
+        for (int k = 0; k < p.HC; ++k) p.X[(int64_t) k * p.E + r] += s * 2.0f * sigm_f(p.inj[k]);
     }
 }
 
@@ -1010,6 +1019,7 @@ struct Engine {
     std::string err;
     bool graphs = true;
     const ggml_tlm_layer * dn_next = nullptr;  // set for DeltaNet's in products: EPI_DNCONV segs convolve with its weights
+    int ks_next = 1;                 // set for a mixer's down products: each row in this many parts (EPI_ADD)
     const TopkP * tk_next = nullptr; // set for the router's product: fgemv picks the experts too (and clears it)
     bool trace = false;          // TIERLM_ENGINE_TRACE=1: each layer's results summed, as TIERLM_TRACE prints ggml's (no graph)
     cudaGraphExec_t exec = nullptr;
@@ -1058,6 +1068,15 @@ struct Engine {
         if (stream) cudaStreamDestroy(stream);
     }
 
+    void trinj(const char * what, int li) {               // (inj holds raw sums: printed as 2 sigmoid, as ggml's)
+        if (!trace) return;
+        cudaStreamSynchronize(stream);
+        float v[16];
+        cudaMemcpy(v, inj, (size_t) m.hc * 4, cudaMemcpyDeviceToHost);
+        for (int k = 0; k < m.hc; ++k) v[k] = 2.0f / (1.0f + expf(-v[k]));
+        cudaMemcpy(tbuf, v, (size_t) m.hc * 4, cudaMemcpyHostToDevice);
+        tr(what, li, tbuf, m.hc);
+    }
     void tr(const char * what, int li, const float * d, int64_t n) {
         if (!trace) return;
         cudaStreamSynchronize(stream);
@@ -1080,12 +1099,14 @@ struct Engine {
 
     // Matrices of one type reading the same input (q8_1 y, or floats yf made q8_1 in each block).
     bool qgemv(Segs p, int type, const char * what) {
+        if (ks_next > 1 && (p.k / (int) ggml_blck_size((ggml_type) type)) % ks_next == 0) p.ks = ks_next;
         if (dn_next) {
             p.cw = dn_next->conv_w; p.cst = dn_next->conv_state; p.cout = dcv;
             p.cd = 2 * m.ssm_state * m.ssm_k_heads + m.ssm_state * m.ssm_v_heads; p.kc = m.ssm_conv;
         }
+        const int ks = p.ks > 1 ? p.ks : 1;
         int blocks = 0;
-        for (int i = 0; i < p.n; ++i) { p.start[i] = blocks; blocks += p.s[i].rows; }
+        for (int i = 0; i < p.n; ++i) { p.start[i] = blocks; blocks += p.s[i].rows * ks; }
         p.start[p.n] = blocks;
         if (blocks == 0) return true;
         const size_t smem = p.yf ? (size_t) (p.k / QK8_1) * sizeof(block_q8_1) : 0;
@@ -1153,17 +1174,22 @@ struct Engine {
     bool mixer(const ggml_tlm_mixer & mx, bool inject, const char * what) {
         const int E = m.n_embd, HC = m.hc, rank = m.hc_rank;
         const float s = m.hc_prescaled ? 1.0f : 1.0f / HC;
-        k_hcnorm<<<HC * (E / 256), 256, 0, stream>>>(X, mx.norm, xn, xq, E, m.rms_eps);
+        // the down/inject products keep raw sums (sd, inj; silu and 2 sigmoid where they're read), each row split in HC
+        // parts (a copy each) that add up, so the few rows spread over the card
+        k_hcnorm<<<HC * (E / 256), 256, 0, stream>>>(X, mx.norm, xn, xq, E, m.rms_eps, sd, rank, inj, inject ? HC : 0);
         if (!check(what)) return false;
         std::vector<std::pair<ggml_tlm_mat, Seg>> l;
         if (mx.di.data) {
-            l.push_back({mx.di, seg(mx.di, EPI_SILU, sd, s, 0, rank)});
-            if (inject) l.push_back({mx.di, seg(mx.di, EPI_SIG2, inj, s, rank, HC)});
+            l.push_back({mx.di, seg(mx.di, EPI_ADD, sd, s, 0, rank)});
+            if (inject) l.push_back({mx.di, seg(mx.di, EPI_ADD, inj, s, rank, HC)});
         } else {
-            l.push_back({mx.down, seg(mx.down, EPI_SILU, sd, s)});
-            if (inject) l.push_back({mx.inj, seg(mx.inj, EPI_SIG2, inj, s)});
+            l.push_back({mx.down, seg(mx.down, EPI_ADD, sd, s)});
+            if (inject) l.push_back({mx.inj, seg(mx.inj, EPI_ADD, inj, s)});
         }
-        if (!products(l, xq, xn, HC * E, what)) return false;
+        ks_next = fuse_on() ? HC : 1;
+        const bool okd = products(l, xq, xn, HC * E, what);
+        ks_next = 1;
+        if (!okd) return false;
         const size_t smem = (size_t) (rank / QK8_1) * sizeof(block_q8_1);
         switch (mx.up.type) {
 #define X(T) case T: k_hcmix<T><<<dim3(E / 32, HC), MIX_NW * WS, smem, stream>>>(mx.up.data, srb_of(mx.up), sd, rank, xn, gmix, mixcnt, h, hq, E, HC, s); break;
@@ -1215,7 +1241,7 @@ struct Engine {
                 tr("ple_res", li, X, (int64_t) HC * E);
             }
             if (!mixer(L.mix_attn, true, "attention mixer")) return false;
-            tr("mix_attn", li, h, E); tr("inj_attn", li, inj, HC);
+            tr("mix_attn", li, h, E); trinj("inj_attn", li);
             if (L.kind == GGML_TLM_DELTANET) {
                 // fused (TIERLM_ENGINE_FUSE=0: apart): the convolution in the in products' epilogue, the l2 norms and
                 // beta/decay in the memory's step, and the gated norm by each head's last block there
@@ -1285,7 +1311,7 @@ struct Engine {
             }
             tr("res_attn", li, X, (int64_t) HC * E);
             if (!mixer(L.mix_ffn, true, "feed-forward mixer")) return false;
-            tr("mix_ffn", li, h, E); tr("inj_ffn", li, inj, HC);
+            tr("mix_ffn", li, h, E); trinj("inj_ffn", li);
             // ---- the experts ----
             {
                 // the shared expert on the side stream: gate/up, then its down product into ysh (the experts' down adds it)
