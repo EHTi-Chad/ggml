@@ -14,6 +14,7 @@
 #include "vecdotq.cuh"
 #include "ggml-tlm.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1603,11 +1604,21 @@ struct Engine {
             }
             if (cudaGraphLaunch(exec, stream) != cudaSuccess) { (void) cudaGetLastError(); err = "graph launch failed"; return 1; }
         } else if (!record()) return 1;
+        using clk = std::chrono::steady_clock;
+        const auto t0 = clk::now();
         const cudaError_t se = cudaStreamSynchronize(stream);
         if (se != cudaSuccess) { err = std::string("the step failed: ") + cudaGetErrorString(se); return 1; }
+        const auto t1 = clk::now();
         ++steps;
         memcpy(out_logits, h_logits, (size_t) m.n_vocab * 4);
         if (out_idx && m.n_qsa > 0) memcpy(out_idx, h_idx, (size_t) m.n_qsa * m.qsa_dim * 4);
+        static const bool prof = getenv("TIERLM_PROFILE") != nullptr;   // (the wait for the card, and the logits' copy)
+        if (prof) {
+            static double w = 0, c = 0; static int n = 0;
+            w += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            c += std::chrono::duration<double, std::milli>(clk::now() - t1).count();
+            if (++n == 64) { fprintf(stderr, "profile: engine step: waiting %.3f ms, logits copy %.3f ms\n", w / n, c / n); w = c = 0; n = 0; }
+        }
         return 0;
     }
 };
