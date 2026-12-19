@@ -231,11 +231,20 @@ static __global__ void __launch_bounds__(FG_RPB * WS) k_fgemv(const Segs p) {
     const int lane = threadIdx.x % WS;
     const W * w = (const W *) s.w + (int64_t) row * s.srb;
     float acc = 0.0f;
-    for (int i = lane; i < p.k; i += WS) acc += wf<W>(w, i) * p.yf[i];
+    constexpr int V = 16 / sizeof(W);                       // numbers in 16 bytes
+    if (p.k % (V * WS) == 0 && ((uintptr_t) w % 16) == 0) {
+        for (int i = lane * V; i < p.k; i += V * WS) {
+            const uint4 raw = *(const uint4 *) (w + i);
+            const W * wv = (const W *) &raw;
+#pragma unroll
+            for (int j = 0; j < V; ++j) acc += wf<W>(wv, j) * p.yf[i + j];
+        }
+    } else {
+        for (int i = lane; i < p.k; i += WS) acc += wf<W>(w, i) * p.yf[i];
+    }
     acc = wsum(acc);
     if (lane == 0) epi_row(p, s, row, acc);
 }
-
 
 // ---- the step's numbers, in the card's memory (written by the graph's first copy) ----
 struct StepIn {
@@ -252,50 +261,65 @@ static __global__ void k_embed(float * X, const float * embd, int E, int HC) {
 }
 
 // ---- a stream mixer's norm: every copy RMS-normed on its own, times w [HC E]; floats and q8_1 ----
-// One block a copy, 256 threads. Thread t has elements j 256 + t, so a warp's 32 in a row are one q8_1 block.
+// A block per copy and 256 of its numbers (each block sums its copy's squares itself: 8 KB from cache), so the norm
+// is spread over the card instead of HC blocks.
 static __global__ void __launch_bounds__(256) k_hcnorm(const float * X, const float * w, float * xn, block_q8_1 * xq, int E, float eps) {
     __shared__ float scratch[32];
-    const int k = blockIdx.x;
+    const int chunks = E / 256;
+    const int k = blockIdx.x / chunks, c = blockIdx.x % chunks;
     const float * x = X + (int64_t) k * E;
     float ss = 0.0f;
-    for (int i = threadIdx.x; i < E; i += 256) ss += x[i] * x[i];
+    for (int i = threadIdx.x * 4; i < E; i += 1024) { const float4 v = *(const float4 *) (x + i); ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w; }
     ss = bsum(ss, scratch);
     const float r = rsqrtf(ss / E + eps);
-    for (int j = 0; j < E / 256; ++j) {
-        const int i = j * 256 + threadIdx.x;
-        const float v = x[i] * r * w[(int64_t) k * E + i];
-        xn[(int64_t) k * E + i] = v;
-        q81_store(xq + ((int64_t) k * E + i) / QK8_1, v);
-    }
+    const int i = c * 256 + threadIdx.x;
+    const float v = x[i] * r * w[(int64_t) k * E + i];
+    xn[(int64_t) k * E + i] = v;
+    q81_store(xq + ((int64_t) k * E + i) / QK8_1, v);
 }
 
 // ---- a stream mixer's read: h[e] = s sum_k sigmoid(up[k E + e] . sd) xn[k E + e] ----
-// The up product's rows of one e for all copies in one block, so the gated mean is made where the rows are: a block of
-// HC warps takes 32 e in a row (warp k the rows k E + e), then makes h for them, and its q8_1 block.
-// sd (rank floats) is made q8_1 here. scale: 1/HC, or 1 when the norm weights already hold it.
+// The up product's rows of one e for all copies in one block, so the gated mean is made where the rows are: a block
+// takes 32 e in a row (one q8_1 block of h), HC x WPC warps, warp (k, w) the rows k E + e of its 32 / WPC e (their
+// loads all in flight together), then the gated mean and h's q8_1 block. sd (rank floats) is made q8_1 here.
+// scale: 1/HC, or 1 when the norm weights already hold it.
+constexpr int MIX_RPW_MAX = 32;
 template <ggml_type T>
-static __global__ void k_hcmix(const void * up, int64_t srb, const float * sd, int rank, const float * xn, float * h, block_q8_1 * hq,
-                               int E, int HC, float scale) {
+static __global__ void __launch_bounds__(512) k_hcmix(const void * up, int64_t srb, const float * sd, int rank, const float * xn, float * h,
+                                                      block_q8_1 * hq, int E, int HC, int WPC, float scale) {
     extern __shared__ char dyn[];
     block_q8_1 * yq = (block_q8_1 *) dyn;                  // rank / 32 blocks
     float * g = (float *) (yq + rank / QK8_1);             // [HC][32]
-    const int lane = threadIdx.x % WS, wk = threadIdx.x / WS;
-    for (int b = wk; b < rank / QK8_1; b += HC) q81_store(yq + b, sd[b * QK8_1 + lane]);
+    const int lane = threadIdx.x % WS, wid = threadIdx.x / WS, nw = blockDim.x / WS;
+    for (int b = wid; b < rank / QK8_1; b += nw) q81_store(yq + b, sd[b * QK8_1 + lane]);
     __syncthreads();
-    const int e0 = blockIdx.x * 32;
-    const int bpr = rank / qt<T>::qk;
-    for (int i = 0; i < 32; ++i) {
-        const float v = wsum(warp_row_dot<T>(up, srb, (int64_t) wk * E + e0 + i, bpr, yq, lane));
-        if (lane == 0) g[wk * 32 + i] = sigm_f(v);
+    const int k = wid / WPC, sub = wid % WPC, rpw = 32 / WPC;
+    const int e0 = blockIdx.x * 32 + sub * rpw;
+    constexpr int qk = qt<T>::qk, qi = qt<T>::qi, vdr = qt<T>::vdr, lpb = qi / vdr, bpi = WS / lpb;
+    const int bpr = rank / qk, kqs = vdr * (lane % lpb);
+    float acc[MIX_RPW_MAX];
+#pragma unroll
+    for (int i = 0; i < MIX_RPW_MAX; ++i) acc[i] = 0.0f;
+    for (int kbx = lane / lpb; kbx < bpr; kbx += bpi) {
+        const block_q8_1 * y = yq + kbx * (qk / QK8_1);
+#pragma unroll
+        for (int i = 0; i < MIX_RPW_MAX; ++i)
+            if (i < rpw) acc[i] += qt<T>::dot(up, y, (int) (((int64_t) k * E + e0 + i) * srb + kbx), kqs);
+    }
+#pragma unroll
+    for (int i = 0; i < MIX_RPW_MAX; ++i) {
+        if (i >= rpw) break;
+        const float v = wsum(acc[i]);
+        if (lane == 0) g[k * 32 + sub * rpw + i] = sigm_f(v);
     }
     __syncthreads();
-    if (wk == 0) {
-        const int e = e0 + lane;
-        float acc = 0.0f;
-        for (int k = 0; k < HC; ++k) acc += g[k * 32 + lane] * xn[(int64_t) k * E + e];
-        acc *= scale;
-        h[e] = acc;
-        q81_store(hq + e / QK8_1, acc);
+    if (wid == 0) {
+        const int e = blockIdx.x * 32 + lane;
+        float s = 0.0f;
+        for (int kk = 0; kk < HC; ++kk) s += g[kk * 32 + lane] * xn[(int64_t) kk * E + e];
+        s *= scale;
+        h[e] = s;
+        q81_store(hq + e / QK8_1, s);
     }
 }
 
@@ -728,29 +752,28 @@ struct ExpP {
 };
 
 template <ggml_type T>
-static __global__ void __launch_bounds__(256) k_expgu(const ExpP p) {
+static __global__ void __launch_bounds__(1024) k_expgu(const ExpP p) {
     __shared__ float a[32];
     const int j = blockIdx.y, f0 = blockIdx.x * 32;
     const int e = p.sel ? p.sel[j] : 0;
-    const int lane = threadIdx.x % WS, wk = threadIdx.x / WS;
+    const int lane = threadIdx.x % WS, wk = threadIdx.x / WS;       // 32 warps: warp wk takes row f0 + wk
     const int bpr = p.K / qt<T>::qk;
-    for (int i = 0; i < 4; ++i) {
-        const int f = f0 + wk * 4 + i;
-        float gv, uv;
-        if (p.gu) {
-            const char * base = (const char *) p.gu;
-            const int64_t r0 = (int64_t) e * p.gu_sexp / p.gu_srb;   // (rows of the whole tensor: expert e's first)
-            gv = wsum(warp_row_dot<T>(base, p.gu_srb, r0 + f, bpr, p.hq, lane));
-            uv = wsum(warp_row_dot<T>(base, p.gu_srb, r0 + p.F + f, bpr, p.hq, lane));
-            if (p.sc_gu) { gv *= p.sc_gu[e]; uv *= p.sc_gu[e]; }
-        } else {
-            gv = wsum(warp_row_dot<T>(p.g, p.g_srb, (int64_t) e * p.g_sexp / p.g_srb + f, bpr, p.hq, lane));
-            uv = wsum(warp_row_dot<T>(p.u, p.u_srb, (int64_t) e * p.u_sexp / p.u_srb + f, bpr, p.hq, lane));
-            if (p.sc_g) gv *= p.sc_g[e];
-            if (p.sc_u) uv *= p.sc_u[e];
-        }
-        if (lane == 0) a[wk * 4 + i] = silu_f(gv) * uv;
+    const int f = f0 + wk;
+    float gv, uv;
+    if (p.gu) {
+        const int64_t r0 = (int64_t) e * p.gu_sexp / p.gu_srb;       // (rows of the whole tensor: expert e's first)
+        gv = warp_row_dot<T>(p.gu, p.gu_srb, r0 + f, bpr, p.hq, lane);
+        uv = warp_row_dot<T>(p.gu, p.gu_srb, r0 + p.F + f, bpr, p.hq, lane);
+        gv = wsum(gv); uv = wsum(uv);
+        if (p.sc_gu) { gv *= p.sc_gu[e]; uv *= p.sc_gu[e]; }
+    } else {
+        gv = warp_row_dot<T>(p.g, p.g_srb, (int64_t) e * p.g_sexp / p.g_srb + f, bpr, p.hq, lane);
+        uv = warp_row_dot<T>(p.u, p.u_srb, (int64_t) e * p.u_sexp / p.u_srb + f, bpr, p.hq, lane);
+        gv = wsum(gv); uv = wsum(uv);
+        if (p.sc_g) gv *= p.sc_g[e];
+        if (p.sc_u) uv *= p.sc_u[e];
     }
+    if (lane == 0) a[wk] = silu_f(gv) * uv;
     __syncthreads();
     if (wk == 0) q81_store(p.actq + (int64_t) j * (p.F / QK8_1) + f0 / QK8_1, a[lane]);
 }
@@ -969,7 +992,7 @@ struct Engine {
     bool mixer(const ggml_tlm_mixer & mx, bool inject, const char * what) {
         const int E = m.n_embd, HC = m.hc, rank = m.hc_rank;
         const float s = m.hc_prescaled ? 1.0f : 1.0f / HC;
-        k_hcnorm<<<HC, 256, 0, stream>>>(X, mx.norm, xn, xq, E, m.rms_eps);
+        k_hcnorm<<<HC * (E / 256), 256, 0, stream>>>(X, mx.norm, xn, xq, E, m.rms_eps);
         if (!check(what)) return false;
         std::vector<std::pair<ggml_tlm_mat, Seg>> l;
         if (mx.di.data) {
@@ -981,8 +1004,10 @@ struct Engine {
         }
         if (!products(l, xq, xn, HC * E, what)) return false;
         const size_t smem = (size_t) (rank / QK8_1) * sizeof(block_q8_1) + (size_t) HC * 32 * sizeof(float);
+        int wpc = 1;                                       // warps a copy: as many as fit in 512 threads (a power of 2)
+        while (HC * wpc * 2 <= 16 && wpc < 32) wpc *= 2;
         switch (mx.up.type) {
-#define X(T) case T: k_hcmix<T><<<E / 32, HC * WS, smem, stream>>>(mx.up.data, srb_of(mx.up), sd, rank, xn, h, hq, E, HC, s); break;
+#define X(T) case T: k_hcmix<T><<<E / 32, HC * wpc * WS, smem, stream>>>(mx.up.data, srb_of(mx.up), sd, rank, xn, h, hq, E, HC, wpc, s); break;
             TLM_QTYPES(X)
 #undef X
             default: return fail(std::string(what) + ": the mixer's up weights are " + ggml_type_name((ggml_type) mx.up.type));
@@ -992,7 +1017,7 @@ struct Engine {
 
     bool gu_launch(int type, dim3 grid, const ExpP & p, const char * what) {
         switch (type) {
-#define X(T) case T: k_expgu<T><<<grid, 256, 0, stream>>>(p); break;
+#define X(T) case T: k_expgu<T><<<grid, 1024, 0, stream>>>(p); break;
             TLM_QTYPES(X)
 #undef X
             default: return fail(std::string(what) + ": expert weights of type " + ggml_type_name((ggml_type) type));
@@ -1039,7 +1064,7 @@ struct Engine {
                 if (!products(l, hq, h, E, "DeltaNet in")) return false;
                 k_dnconv<<<CD / S, S, 0, stream>>>(proj, ba, L.conv_w, L.conv_state, L.dt, L.a, dq, dk, dv, beta, dec, S, Hk, Hv, m.ssm_conv, m.rms_eps);
                 if (!check("DeltaNet convolution")) return false;
-                k_dnrec<<<Hv, 256, 0, stream>>>(L.ssm_state, dq, dk, dv, beta, dec, proj + CD, L.ssm_norm, oq, Hk, m.rms_eps, 1);
+                k_dnrec<<<Hv, 256, 0, stream>>>(L.ssm_state, dq, dk, dv, beta, dec, proj + CD, L.ssm_norm, oq, Hk, m.rms_eps, m.dn_sigmoid_gate);
                 if (!check("DeltaNet memory")) return false;
                 if (!products({{L.ssm_out, seg(L.ssm_out, EPI_INJECT, nullptr)}}, oq, nullptr, S * Hv, "DeltaNet out")) return false;
             } else {

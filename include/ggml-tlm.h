@@ -107,6 +107,7 @@ struct ggml_tlm_model {
     float   rms_eps;
     // DeltaNet
     int     ssm_state, ssm_k_heads, ssm_v_heads, ssm_conv;   // S, Hk, Hv, KC
+    int     dn_sigmoid_gate;                 // the DeltaNet output gate: sigmoid (1) or silu (0)
     // attention
     int     n_head, n_head_kv, head_dim, n_rot;
     float   rope_base, rope_scale, rope_attn_factor;
