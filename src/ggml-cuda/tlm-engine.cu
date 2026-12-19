@@ -465,6 +465,56 @@ static __global__ void __launch_bounds__(MIX_NW * WS) k_hcmix(const void * up, i
     q81_store(hq + e / QK8_1, s);
 }
 
+// The same with a block per 32 e and all HC copies (a warp per e, its HC rows together): h and its q8_1 block made in
+// the block, no counters or second pass. (TIERLM_ENGINE_FUSE=0: k_hcmix.)
+template <ggml_type T>
+static __global__ void __launch_bounds__(1024) k_hcmix2(const void * up, int64_t srb, const float * sd, int rank, int parts, const float * xn,
+                                                       float * h, block_q8_1 * hq, int E, int HC, float scale,
+                                                       const float * injr, float * injf, int64_t rowb) {
+    for (int k = 0; k < HC; ++k) l2_hint((const char *) up + ((int64_t) k * E + blockIdx.x * 32) * rowb, 32 * rowb);
+    TLM_PDL_WAIT();
+    TLM_PDL_LAUNCH();
+    if (injf && blockIdx.x == 0 && threadIdx.x < HC) {      // each copy's share: 2 sigmoid of its parts' sum
+        float z = 0.0f;
+        for (int q = 0; q < parts; ++q) z += injr[q * HC + threadIdx.x];
+        injf[threadIdx.x] = 2.0f * sigm_f(z);
+    }
+    extern __shared__ char dyn[];
+    block_q8_1 * yq = (block_q8_1 *) dyn;                  // rank / 32 blocks
+    __shared__ float hs[32];
+    const int lane = threadIdx.x % WS, wid = threadIdx.x / WS;
+    const int e = blockIdx.x * 32 + wid;
+    float xv[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) xv[k] = k < HC && lane == 0 ? xn[(int64_t) k * E + e] : 0.0f;
+    for (int b = wid; b < rank / QK8_1; b += 32) {          // (sd: raw sums, in parts)
+        float z = 0.0f;
+        for (int q = 0; q < parts; ++q) z += sd[q * rank + b * QK8_1 + lane];
+        q81_store(yq + b, silu_f(z));
+    }
+    __syncthreads();
+    constexpr int qk = qt<T>::qk, qi = qt<T>::qi, vdr = qt<T>::vdr, lpb = qi / vdr, bpi = WS / lpb;
+    const int bpr = rank / qk, kqs = vdr * (lane % lpb);
+    float acc[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
+    for (int kbx = lane / lpb; kbx < bpr; kbx += bpi) {
+        const block_q8_1 * y = yq + kbx * (qk / QK8_1);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) if (k < HC) acc[k] += qt<T>::dot(up, y, (int) (((int64_t) k * E + e) * srb + kbx), kqs);
+    }
+    float hv = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) if (k < HC) { const float v = wsum(acc[k]); hv += sigm_f(v) * xv[k]; }
+    if (lane == 0) hs[wid] = hv * scale;
+    __syncthreads();
+    if (wid == 0) {
+        const float v = hs[lane];
+        h[blockIdx.x * 32 + lane] = v;
+        q81_store(hq + blockIdx.x, v);
+    }
+}
+
 // ---- Gated DeltaNet, one token ----
 // The short causal convolution (KC taps, the last KC - 1 inputs kept per channel: state [KC - 1, conv_dim]), silu, and
 // q and k normed to length 1 per head. One block a head's S channels (q heads, then k heads, then v heads). Block 0
@@ -1273,7 +1323,8 @@ struct Engine {
         if (!okd) return false;
         const size_t smem = (size_t) (rank / QK8_1) * sizeof(block_q8_1);
         switch (mx.up.type) {
-#define X(T) case T: launch(k_hcmix<T>, dim3(E / 32, HC), MIX_NW * WS, smem, mx.up.data, srb_of(mx.up), sd, rank, ks, xn, gmix, mixcnt, h, hq, E, HC, s, inj, inject ? injf : nullptr, (int64_t) mx.up.nb1); break;
+#define X(T) case T: if (fuse_on()) launch(k_hcmix2<T>, dim3(E / 32), 1024, smem, mx.up.data, srb_of(mx.up), sd, rank, ks, xn, h, hq, E, HC, s, inj, inject ? injf : nullptr, (int64_t) mx.up.nb1); \
+                           else launch(k_hcmix<T>, dim3(E / 32, HC), MIX_NW * WS, smem, mx.up.data, srb_of(mx.up), sd, rank, ks, xn, gmix, mixcnt, h, hq, E, HC, s, inj, inject ? injf : nullptr, (int64_t) mx.up.nb1); break;
             TLM_QTYPES(X)
 #undef X
             default: return fail(std::string(what) + ": the mixer's up weights are " + ggml_type_name((ggml_type) mx.up.type));
