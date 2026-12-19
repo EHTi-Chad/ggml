@@ -876,6 +876,7 @@ struct Engine {
     std::vector<ggml_tlm_layer> layers;
     std::string err;
     bool graphs = true;
+    bool trace = false;          // TIERLM_ENGINE_TRACE=1: each layer's results summed, as TIERLM_TRACE prints ggml's (no graph)
     cudaGraphExec_t exec = nullptr;
     int steps = 0;
 
@@ -917,6 +918,19 @@ struct Engine {
         for (void * v : allocs) cudaFree(v);
         for (void * v : {(void *) h_step, (void *) h_embd, (void *) h_ple, (void *) h_logits, (void *) h_idx}) if (v) cudaFreeHost(v);
         if (stream) cudaStreamDestroy(stream);
+    }
+
+    void tr(const char * what, int li, const float * d, int64_t n) {
+        if (!trace) return;
+        cudaStreamSynchronize(stream);
+        std::vector<float> v((size_t) n);
+        cudaMemcpy(v.data(), d, (size_t) n * 4, cudaMemcpyDeviceToHost);
+        double sm = 0, ss = 0;
+        for (float f : v) { sm += f; ss += (double) f * f; }
+        char name[64];
+        snprintf(name, sizeof name, "%s-%d", what, li);
+        fprintf(stderr, "trace %-16s [%lld,1,1] sum %.6g rms %.6g | last: %.5g %.5g %.5g %.5g\n", name, (long long) n, sm, std::sqrt(ss / std::max<int64_t>(1, n)),
+                v[0], n > 1 ? v[1] : 0.0f, n > 2 ? v[2] : 0.0f, n > 3 ? v[3] : 0.0f);
     }
 
     // ---- launches ----
@@ -1053,8 +1067,10 @@ struct Engine {
                         m.ple_kernel, m.ple_dil, m.rms_eps};
                 k_ple<<<HC, 256, 0, stream>>>(pp);
                 if (!check("PLE")) return false;
+                tr("ple_res", li, X, (int64_t) HC * E);
             }
             if (!mixer(L.mix_attn, true, "attention mixer")) return false;
+            tr("mix_attn", li, h, E); tr("inj_attn", li, inj, HC);
             if (L.kind == GGML_TLM_DELTANET) {
                 std::vector<std::pair<ggml_tlm_mat, Seg>> l;
                 if (L.qkvz.data) l.push_back({L.qkvz, seg(L.qkvz, EPI_STORE, proj)});
@@ -1101,7 +1117,9 @@ struct Engine {
                 if (!check("attention")) return false;
                 if (!products({{L.wo, seg(L.wo, EPI_INJECT, nullptr)}}, oq, nullptr, hd * nh, "attention out")) return false;
             }
+            tr("res_attn", li, X, (int64_t) HC * E);
             if (!mixer(L.mix_ffn, true, "feed-forward mixer")) return false;
+            tr("mix_ffn", li, h, E); tr("inj_ffn", li, inj, HC);
             // ---- the experts ----
             {
                 std::vector<std::pair<ggml_tlm_mat, Seg>> l = {{L.router, seg(L.router, EPI_STORE, rlog)}};
@@ -1140,11 +1158,13 @@ struct Engine {
                 if (!products({{L.down_s, seg(L.down_s, EPI_INJECT_SH, nullptr)}}, shq, nullptr, m.n_ff_shexp, "shared expert down",
                               yexp, L.gate_inp_s.data ? sgraw : nullptr)) return false;
             }
+            tr("res", li, X, (int64_t) HC * E);
         }
         // ---- the last mixer and the head ----
         ggml_tlm_mixer last{};
         last.norm = m.out_norm; last.down = m.out_down; last.up = m.out_up;
         if (!mixer(last, false, "last mixer")) return false;
+        tr("final", -1, h, E);
         if (!products({{m.head, seg(m.head, EPI_STORE, logits, 1.0f, 0, m.n_vocab)}}, hq, h, E, "output head")) return false;
         cudaMemcpyAsync(h_logits, logits, (size_t) m.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream);
         if (m.n_qsa > 0) cudaMemcpyAsync(h_idx, idxk, (size_t) m.n_qsa * m.qsa_dim * sizeof(float), cudaMemcpyDeviceToHost, stream);
@@ -1159,6 +1179,8 @@ struct Engine {
         ggml_cuda_set_device(device);
         const char * ge = getenv("TIERLM_ENGINE_GRAPH");
         graphs = !(ge && !strcmp(ge, "0"));
+        trace = getenv("TIERLM_ENGINE_TRACE") != nullptr;
+        if (trace) graphs = false;
         const int E = m.n_embd, HC = m.hc, S = m.ssm_state, Hk = m.ssm_k_heads, Hv = m.ssm_v_heads, hd = m.head_dim;
         // ---- what this engine handles ----
         if (HC < 1 || HC > 8) return fail("hyper-connection copies other than 1 to 8");
