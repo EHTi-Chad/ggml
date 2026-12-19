@@ -899,7 +899,7 @@ struct Engine {
     int steps = 0;
 
     // working memory on the card
-    float *X = nullptr, *gmix = nullptr, *xn = nullptr, *sd = nullptr, *inj = nullptr, *h = nullptr;
+    float *X = nullptr, *tbuf = nullptr, *gmix = nullptr, *xn = nullptr, *sd = nullptr, *inj = nullptr, *h = nullptr;
     float *proj = nullptr, *dno = nullptr, *ba = nullptr, *dq = nullptr, *dk = nullptr, *dv = nullptr, *beta = nullptr, *dec = nullptr;
     float *qg = nullptr, *kk = nullptr, *vv = nullptr, *qbuf = nullptr, *iq = nullptr, *ik = nullptr, *iqbuf = nullptr, *score = nullptr;
     float *part_o = nullptr, *part_m = nullptr, *part_l = nullptr;
@@ -1099,6 +1099,7 @@ struct Engine {
                 k_dnrec<<<dim3(Hv, 4), 128, 0, stream>>>(L.ssm_state, dq, dk, dv, beta, dec, dno, Hk);
                 k_dngate<<<Hv, 128, 0, stream>>>(dno, proj + CD, L.ssm_norm, oq, m.rms_eps, m.dn_sigmoid_gate);
                 if (!check("DeltaNet memory")) return false;
+                if (trace) { if (!products({{L.ssm_out, seg(L.ssm_out, EPI_STORE, tbuf)}}, oq, nullptr, S * Hv, "trace")) return false; tr("attn_out", li, tbuf, E); }
                 if (!products({{L.ssm_out, seg(L.ssm_out, EPI_INJECT, nullptr)}}, oq, nullptr, S * Hv, "DeltaNet out")) return false;
             } else {
                 std::vector<std::pair<ggml_tlm_mat, Seg>> l = {{L.wq, seg(L.wq, EPI_STORE, qg)}, {L.wk, seg(L.wk, EPI_STORE, kk)},
@@ -1132,6 +1133,7 @@ struct Engine {
                 else           k_attn<128><<<dim3(nkv, ATT_SPLIT), 256, 0, stream>>>(at);
                 k_attcomb<<<nh, hd, 0, stream>>>(part_o, part_m, part_l, qg, oq, hd);
                 if (!check("attention")) return false;
+                if (trace) { if (!products({{L.wo, seg(L.wo, EPI_STORE, tbuf)}}, oq, nullptr, hd * nh, "trace")) return false; tr("attn_out", li, tbuf, E); }
                 if (!products({{L.wo, seg(L.wo, EPI_INJECT, nullptr)}}, oq, nullptr, hd * nh, "attention out")) return false;
             }
             tr("res_attn", li, X, (int64_t) HC * E);
@@ -1167,6 +1169,22 @@ struct Engine {
                 dp.d = L.down.data; dp.srb = (int64_t) L.down.nb1 / bd; dp.sexp = (int64_t) L.down.nb2 / bd;
                 dp.sel = sel; dp.wsel = wsel; dp.sc_down = L.sc_down; dp.actq = actq; dp.y = yexp; dp.F = F; dp.nu = NU; dp.E = E;
                 if (!down_launch(L.down.type, dim3(E / 8), NU * WS, dp, "experts down")) return false;
+                if (trace) {                                        // the experts' and shared expert's sum, before it goes in
+                    Segs p = segs_base();
+                    p.s[0] = seg(L.down_s, EPI_STORE, tbuf); p.n = 1;
+                    p.y = nullptr; p.yf = shg; p.yg = shu; p.k = m.n_ff_shexp;
+                    if (!qgemv(p, L.down_s.type, "trace")) return false;
+                    cudaStreamSynchronize(stream);
+                    std::vector<float> a((size_t) E), b((size_t) E);
+                    float g = 0.0f;
+                    cudaMemcpy(a.data(), tbuf, (size_t) E * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(b.data(), yexp, (size_t) E * 4, cudaMemcpyDeviceToHost);
+                    if (L.gate_inp_s.data) cudaMemcpy(&g, sgraw, 4, cudaMemcpyDeviceToHost);
+                    const float gs = L.gate_inp_s.data ? 1.0f / (1.0f + expf(-g)) : 1.0f;
+                    for (int i = 0; i < E; ++i) a[(size_t) i] = a[(size_t) i] * gs + b[(size_t) i];
+                    cudaMemcpy(tbuf, a.data(), (size_t) E * 4, cudaMemcpyHostToDevice);
+                    tr("ffn_out", li, tbuf, E);
+                }
                 {
                     Segs p = segs_base();
                     p.s[0] = seg(L.down_s, EPI_INJECT_SH, nullptr); p.n = 1;
@@ -1259,7 +1277,7 @@ struct Engine {
         const int64_t projn = std::max<int64_t>((int64_t) CD + S * Hv, 1);
         const int nq = m.n_head * hd;
         const int on_n = std::max(S * Hv, nq);
-        bool ok = dalloc(X, (size_t) HC * E * 4) && dalloc(gmix, (size_t) HC * E * 4) && dalloc(mixcnt, (size_t) (E / 32) * 4) && dalloc(xn, (size_t) HC * E * 4) && dalloc(xq, (size_t) HC * E / QK8_1 * sizeof(block_q8_1)) &&
+        bool ok = dalloc(X, (size_t) HC * E * 4) && dalloc(tbuf, (size_t) HC * E * 4) && dalloc(gmix, (size_t) HC * E * 4) && dalloc(mixcnt, (size_t) (E / 32) * 4) && dalloc(xn, (size_t) HC * E * 4) && dalloc(xq, (size_t) HC * E / QK8_1 * sizeof(block_q8_1)) &&
                   dalloc(sd, (size_t) m.hc_rank * 4) && dalloc(inj, 64) && dalloc(h, (size_t) E * 4) && dalloc(hq, (size_t) E / QK8_1 * sizeof(block_q8_1)) &&
                   dalloc(proj, (size_t) projn * 4) && dalloc(dno, (size_t) S * Hv * 4) && dalloc(ba, (size_t) 2 * Hv * 4) && dalloc(dq, (size_t) S * Hk * 4) && dalloc(dk, (size_t) S * Hk * 4) &&
                   dalloc(dv, (size_t) S * Hv * 4) && dalloc(beta, (size_t) Hv * 4) && dalloc(dec, (size_t) Hv * 4) &&
