@@ -6517,6 +6517,14 @@ static void ggml_backend_cuda_trim_pools(ggml_backend_t backend) {
             ctx->pools[ctx->device][s]->trim();
         }
     }
+#ifdef USE_CUDA_GRAPH
+    // A recorded graph holds the scratch addresses it was recorded with, and running it again takes nothing from the pool:
+    // after a trim they may not be mapped. So the recordings go too. TIERLM_TRIM_KEEP_GRAPHS=1: kept, as before.
+    static const bool keep = getenv("TIERLM_TRIM_KEEP_GRAPHS") != nullptr;
+    if (!keep) {
+        ctx->cuda_graphs.clear();
+    }
+#endif
 }
 
 // (tierlm) the token engine, see tlm-engine.cu and include/ggml-tlm.h
